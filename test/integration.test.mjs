@@ -384,7 +384,9 @@ describe('hook.mjs integration suite', () => {
     const dataDir = createTempDir();
     const wsRoot = createTempDir('ws-proj-');
     const wsA = path.join(wsRoot, 'AlphaRepo');
-    const wsB = `${wsA.toLowerCase()}${path.sep}`;
+    const wsB = process.platform === 'win32'
+      ? `${wsA.toLowerCase()}${path.sep}`
+      : `${wsA}${path.sep}`;
     fs.mkdirSync(wsA, { recursive: true });
 
     const sessA = 'conv-alpha-111111';
