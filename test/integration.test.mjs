@@ -7,7 +7,14 @@ import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { after, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { detectGitContext, matchPathPattern, openStore } from '../lib/store.mjs';
+import {
+  RUNNING_STALE_SEC,
+  detectGitContext,
+  extractCleanTaskSummary,
+  matchPathPattern,
+  normalizeWorkspaceKey,
+  openStore,
+} from '../lib/store.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -3161,6 +3168,536 @@ describe('v1.0.0 collaboration upgrade suite (migration, FTS5, locks, hooks, ack
         dataDir
       );
       assert.deepStrictEqual(resMatching.json, { decision: 'allow' });
+    }
+  });
+});
+
+describe('v2.0.0 UX backend suite (taskSummary, /compact hook, uiPrefs, human locks, playbooks)', () => {
+  it('extractCleanTaskSummary, RUNNING_STALE_SEC=75, and pre-v2.0 task_summary migration/backfill work idempotently', () => {
+    assert.equal(RUNNING_STALE_SEC, 75);
+
+    // Direct unit checks for extractCleanTaskSummary
+    assert.equal(extractCleanTaskSummary(null), '');
+    assert.equal(extractCleanTaskSummary(undefined), '');
+    assert.equal(extractCleanTaskSummary('   \n\t  '), '');
+    assert.equal(extractCleanTaskSummary('/compact'), '');
+    assert.equal(extractCleanTaskSummary('  /COMPACT  '), '');
+    assert.equal(extractCleanTaskSummary('/compact summarize conversation'), '');
+    assert.equal(extractCleanTaskSummary('/clear'), '');
+    assert.equal(extractCleanTaskSummary('/help'), '');
+    assert.equal(extractCleanTaskSummary('/status'), '');
+    assert.equal(extractCleanTaskSummary('/plan'), '');
+    assert.equal(extractCleanTaskSummary('/swarm   赶紧摇人,\n立马排查  '), '赶紧摇人, 立马排查');
+    assert.equal(extractCleanTaskSummary('/review   check   auth   token  '), 'check auth token');
+
+    const longInput = `  ${'A'.repeat(120)}   tail  `;
+    const truncated = extractCleanTaskSummary(longInput);
+    assert.equal(truncated.length, 90);
+    assert.equal(truncated, 'A'.repeat(90));
+
+    // Seed pre-v2.0 (v1.0.0) SQLite DB lacking task_summary column
+    const dataDir = createTempDir('v2-legacy-');
+    const dbPath = path.join(dataDir, 'sync.db');
+    const now = Date.now();
+    const legacyChannel = 'ws:v2legacy-abcdef';
+    const sessPrompt = 'v2-legacy-prompt-111';
+    const sessSwarm = 'v2-legacy-swarm-222';
+    const sessCompact = 'v2-legacy-compact-333';
+    const sessStale = 'v2-legacy-stale-444';
+
+    const legacyDb = new DatabaseSync(dbPath);
+    try {
+      legacyDb.exec(`
+        PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = NORMAL;
+
+        CREATE TABLE sessions (
+          conversation_id TEXT PRIMARY KEY,
+          alias TEXT NOT NULL,
+          workspace TEXT NOT NULL DEFAULT '',
+          cwd TEXT NOT NULL DEFAULT '',
+          model_name TEXT NOT NULL DEFAULT '',
+          default_channel TEXT NOT NULL DEFAULT 'global',
+          last_user_input TEXT NOT NULL DEFAULT '',
+          last_edited_files TEXT NOT NULL DEFAULT '[]',
+          stop_continue_count INTEGER NOT NULL DEFAULT 0,
+          run_state TEXT NOT NULL DEFAULT 'idle',
+          watch_token TEXT NOT NULL DEFAULT '',
+          watch_pid INTEGER NOT NULL DEFAULT 0,
+          watch_heartbeat_at INTEGER NOT NULL DEFAULT 0,
+          watch_stop_requested INTEGER NOT NULL DEFAULT 0,
+          git_branch TEXT NOT NULL DEFAULT '',
+          git_worktree TEXT NOT NULL DEFAULT '',
+          created_at INTEGER NOT NULL,
+          last_seen_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE subscriptions (
+          conversation_id TEXT NOT NULL,
+          channel TEXT NOT NULL,
+          last_seen_seq INTEGER NOT NULL DEFAULT 0,
+          joined_at INTEGER NOT NULL,
+          PRIMARY KEY (conversation_id, channel)
+        );
+
+        CREATE TABLE messages (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT,
+          channel TEXT NOT NULL,
+          topic_id TEXT,
+          sender_id TEXT NOT NULL,
+          sender_alias TEXT NOT NULL,
+          to_session TEXT,
+          kind TEXT NOT NULL DEFAULT 'msg',
+          priority TEXT NOT NULL DEFAULT 'normal',
+          require_ack INTEGER NOT NULL DEFAULT 0,
+          body TEXT NOT NULL,
+          created_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE channels_meta (
+          channel TEXT PRIMARY KEY,
+          display_name TEXT NOT NULL DEFAULT '',
+          description TEXT NOT NULL DEFAULT '',
+          archived INTEGER NOT NULL DEFAULT 0,
+          created_by TEXT NOT NULL DEFAULT '',
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE topics (
+          topic_id TEXT PRIMARY KEY,
+          channel TEXT NOT NULL,
+          title TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'open',
+          created_by TEXT NOT NULL DEFAULT '',
+          created_by_alias TEXT NOT NULL DEFAULT '',
+          resolution TEXT NOT NULL DEFAULT '',
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE topic_members (
+          conversation_id TEXT NOT NULL,
+          topic_id TEXT NOT NULL,
+          last_seen_seq INTEGER NOT NULL DEFAULT 0,
+          joined_at INTEGER NOT NULL,
+          PRIMARY KEY (conversation_id, topic_id)
+        );
+
+        CREATE TABLE meta (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL
+        );
+      `);
+
+      const insSess = legacyDb.prepare(`
+        INSERT INTO sessions (
+          conversation_id, alias, workspace, cwd, model_name, default_channel,
+          last_user_input, last_edited_files, stop_continue_count, run_state,
+          git_branch, git_worktree, created_at, last_seen_at
+        ) VALUES (?, ?, 'D:/V2Legacy', 'D:/V2Legacy', 'pro', ?, ?, '[]', 0, ?, 'main', '', ?, ?)
+      `);
+      insSess.run(sessPrompt, 'legacy-prompt', legacyChannel, '  修复登录鉴权   Token 过期问题\n并补充测试  ', 'idle', now - 10000, now - 5000);
+      insSess.run(sessSwarm, 'legacy-swarm', legacyChannel, '/swarm 赶紧摇人,立马修', 'running', now - 9000, now - 2000);
+      insSess.run(sessCompact, 'legacy-compact', legacyChannel, '/compact', 'idle', now - 8000, now - 4000);
+      // 80s > RUNNING_STALE_SEC (75s): running DB row must compute effective runState 'idle'
+      insSess.run(sessStale, 'legacy-stale', legacyChannel, '排查慢查询', 'running', now - 90000, now - 80000);
+    } finally {
+      legacyDb.close();
+    }
+
+    const store1 = openStore(dataDir);
+    try {
+      const listSnap = store1.listSessions({});
+      const statusSnap = store1.getStatusSnapshot();
+      const dashSnap = store1.getDashboardSnapshot({});
+
+      for (const snap of [listSnap, statusSnap, dashSnap]) {
+        assert.equal(snap.sessions.find((s) => s.conversationId === sessPrompt)?.taskSummary, '修复登录鉴权 Token 过期问题 并补充测试');
+        assert.equal(snap.sessions.find((s) => s.conversationId === sessSwarm)?.taskSummary, '赶紧摇人,立马修');
+        assert.equal(snap.sessions.find((s) => s.conversationId === sessCompact)?.taskSummary, '');
+        const staleItem = snap.sessions.find((s) => s.conversationId === sessStale);
+        assert.equal(staleItem?.taskSummary, '排查慢查询');
+        assert.equal(staleItem?.runState, 'idle');
+        assert.equal(staleItem?.status, 'recent');
+      }
+    } finally {
+      store1.close();
+    }
+
+    // Re-opening must be idempotent
+    const store2 = openStore(dataDir);
+    try {
+      assert.equal(
+        store2.listSessions({}).sessions.find((s) => s.conversationId === sessPrompt)?.taskSummary,
+        '修复登录鉴权 Token 过期问题 并补充测试'
+      );
+    } finally {
+      store2.close();
+    }
+
+    const verifyDb = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const cols = new Set(verifyDb.prepare('PRAGMA table_info(sessions)').all().map((c) => c.name));
+      assert.ok(cols.has('task_summary'), 'sessions table must include migrated task_summary column');
+      assert.equal(
+        verifyDb.prepare('SELECT task_summary FROM sessions WHERE conversation_id = ?').get(sessPrompt)?.task_summary,
+        '修复登录鉴权 Token 过期问题 并补充测试'
+      );
+    } finally {
+      verifyDb.close();
+    }
+  });
+
+  it('real user prompt sets taskSummary and subsequent /compact via hook.mjs PreInvocation preserves taskSummary without switching idle to running', async () => {
+    const dataDir = createTempDir('v2-compact-hook-');
+    const ws = path.join(createTempDir('v2-compact-ws-'), 'CompactRepo');
+    fs.mkdirSync(ws, { recursive: true });
+    const sess = 'conv-v2-compact-111';
+
+    await runHook('SessionStart', { conversationId: sess, workspacePaths: [ws], cwd: ws, modelName: 'pro' }, dataDir);
+
+    // 1. Real user prompt populates taskSummary and keeps runState running
+    const preReal = await runHook('PreInvocation', {
+      conversationId: sess,
+      workspacePaths: [ws],
+      cwd: ws,
+      lastUserInput: '实现 OAuth2 登录并补充单元测试',
+      invocationNum: 1,
+    }, dataDir);
+    assert.deepStrictEqual(preReal.json, {});
+
+    let status = await runCli(['status'], dataDir);
+    let item = status.sessions.find((s) => s.conversationId === sess);
+    assert.equal(item?.taskSummary, '实现 OAuth2 登录并补充单元测试');
+    assert.equal(item?.runState, 'running');
+    assert.equal(item?.status, 'online');
+
+    // 2. Stop hook moves session to idle while preserving taskSummary
+    const stopOut = await runHook('Stop', {
+      conversationId: sess,
+      workspacePaths: [ws],
+      terminationReason: 'NO_TOOL_CALL',
+      continuationActive: false,
+    }, dataDir);
+    assert.deepStrictEqual(stopOut.json, {});
+
+    status = await runCli(['status'], dataDir);
+    item = status.sessions.find((s) => s.conversationId === sess);
+    assert.equal(item?.runState, 'idle');
+    assert.equal(item?.status, 'idle');
+    assert.equal(item?.taskSummary, '实现 OAuth2 登录并补充单元测试');
+
+    // 3. Subsequent /compact via PreInvocation must preserve taskSummary AND keep runState idle
+    const preCompact1 = await runHook('PreInvocation', {
+      conversationId: sess,
+      workspacePaths: [ws],
+      cwd: ws,
+      lastUserInput: '/compact',
+      invocationNum: 2,
+    }, dataDir);
+    assert.deepStrictEqual(preCompact1.json, {});
+
+    const preCompact2 = await runHook('PreInvocation', {
+      conversationId: sess,
+      workspacePaths: [ws],
+      cwd: ws,
+      lastUserInput: '  /COMPACT keep recent context  ',
+      invocationNum: 3,
+    }, dataDir);
+    assert.deepStrictEqual(preCompact2.json, {});
+
+    status = await runCli(['status'], dataDir);
+    item = status.sessions.find((s) => s.conversationId === sess);
+    assert.equal(item?.taskSummary, '实现 OAuth2 登录并补充单元测试');
+    assert.equal(item?.runState, 'idle');
+    assert.equal(item?.status, 'idle');
+
+    const db = new DatabaseSync(path.join(dataDir, 'sync.db'), { readOnly: true });
+    try {
+      const row = db.prepare('SELECT run_state, task_summary FROM sessions WHERE conversation_id = ?').get(sess);
+      assert.equal(row?.run_state, 'idle');
+      assert.equal(row?.task_summary, '实现 OAuth2 登录并补充单元测试');
+    } finally {
+      db.close();
+    }
+
+    // 4. Subsequent real prompt updates taskSummary and transitions back to running
+    await runHook('PreInvocation', {
+      conversationId: sess,
+      workspacePaths: [ws],
+      cwd: ws,
+      lastUserInput: '/swarm 修复支付回调幂等校验',
+      invocationNum: 4,
+    }, dataDir);
+
+    status = await runCli(['status'], dataDir);
+    item = status.sessions.find((s) => s.conversationId === sess);
+    assert.equal(item?.taskSummary, '修复支付回调幂等校验');
+    assert.equal(item?.runState, 'running');
+  });
+
+  it('getUiPrefs and setUiPref persist defaults and updates into getDashboardSnapshot().uiPrefs', () => {
+    const dataDir = createTempDir('v2-uiprefs-');
+    const store1 = openStore(dataDir);
+    try {
+      assert.deepStrictEqual(store1.getUiPrefs(), {
+        onboardingDismissed: false,
+        collapseFileEdits: true,
+        hideBlankIdleSessions: false,
+      });
+      assert.deepStrictEqual(store1.getDashboardSnapshot({}).uiPrefs, {
+        onboardingDismissed: false,
+        collapseFileEdits: true,
+        hideBlankIdleSessions: false,
+      });
+
+      assert.throws(() => store1.setUiPref({ key: 'invalidKey', value: true }), /Invalid uiPref key/);
+
+      const after1 = store1.setUiPref({ key: 'onboardingDismissed', value: true });
+      assert.equal(after1.onboardingDismissed, true);
+      const after2 = store1.setUiPref({ key: 'collapseFileEdits', value: 'false' });
+      assert.equal(after2.collapseFileEdits, false);
+      const after3 = store1.setUiPref({ key: 'hideBlankIdleSessions', value: 1 });
+      assert.equal(after3.hideBlankIdleSessions, true);
+
+      assert.deepStrictEqual(store1.getDashboardSnapshot({}).uiPrefs, {
+        onboardingDismissed: true,
+        collapseFileEdits: false,
+        hideBlankIdleSessions: true,
+      });
+    } finally {
+      store1.close();
+    }
+
+    // Reopen store to verify SQLite meta persistence
+    const store2 = openStore(dataDir);
+    try {
+      assert.deepStrictEqual(store2.getUiPrefs(), {
+        onboardingDismissed: true,
+        collapseFileEdits: false,
+        hideBlankIdleSessions: true,
+      });
+      assert.deepStrictEqual(store2.getDashboardSnapshot({}).uiPrefs, {
+        onboardingDismissed: true,
+        collapseFileEdits: false,
+        hideBlankIdleSessions: true,
+      });
+    } finally {
+      store2.close();
+    }
+  });
+
+  it('human-ui acquireFileLocks creates zero human-ui session rows, infers workspaceKey from ws:* channel, and blocks AI PreToolUse edits', async () => {
+    const dataDir = createTempDir('v2-human-lock-');
+    const ws = path.join(createTempDir('v2-human-lock-ws-'), 'HumanLockIntRepo');
+    fs.mkdirSync(ws, { recursive: true });
+    const expectedWsKey = normalizeWorkspaceKey(ws);
+
+    const sessA = 'conv-v2-hl-alpha';
+    const startA = await runHook('SessionStart', { conversationId: sessA, workspacePaths: [ws], cwd: ws, modelName: 'pro' }, dataDir);
+    const wsChannel = /channels=([^\s|]+)/.exec(assertStrictInjectSteps(startA.json, 'SessionStart human lock'))?.[1];
+    assert.ok(wsChannel && wsChannel.startsWith('ws:humanlockintrepo-'));
+
+    let humanLockId;
+    const store = openStore(dataDir);
+    try {
+      const acq = store.acquireFileLocks({
+        conversationId: 'human-ui',
+        channel: wsChannel,
+        paths: ['src/critical.mjs', 'docs/**'],
+        mode: 'exclusive',
+        ttlSec: 1200,
+        reason: '人工评审中禁止覆盖',
+      });
+      assert.equal(acq.ok, true);
+      assert.equal(acq.acquired.length, 2);
+      const primary = acq.acquired.find((l) => l.pathPattern === 'src/critical.mjs');
+      assert.ok(primary);
+      humanLockId = primary.lockId;
+      assert.equal(primary.workspaceKey, expectedWsKey);
+      assert.equal(primary.channel, wsChannel);
+      assert.equal(primary.ownerId, 'human-ui');
+      assert.equal(primary.ownerAlias, '人工保护');
+      assert.equal(primary.ownerRunState, 'running');
+      assert.equal(primary.isHumanLock, true);
+
+      // Renewing human-ui lock succeeds idempotently without self-conflict
+      const renew = store.acquireFileLocks({
+        conversationId: 'human-ui',
+        channel: wsChannel,
+        paths: ['src/critical.mjs'],
+        mode: 'exclusive',
+        ttlSec: 1800,
+        reason: '延长人工保护期',
+      });
+      assert.equal(renew.ok, true);
+      assert.equal(renew.acquired[0].lockId, humanLockId);
+      assert.equal(renew.acquired[0].reason, '延长人工保护期');
+
+      // Peer AI acquireFileLocks conflicts with human-ui lock
+      const aiConflict = store.acquireFileLocks({
+        conversationId: sessA,
+        workspace: ws,
+        paths: ['src/critical.mjs'],
+        mode: 'exclusive',
+      });
+      assert.equal(aiConflict.ok, false);
+      assert.equal(aiConflict.conflicts.length, 1);
+      assert.equal(aiConflict.conflicts[0].isHumanLock, true);
+      assert.equal(aiConflict.conflicts[0].ownerAlias, '人工保护');
+
+      // Zero human-ui session pollution in snapshots
+      assert.equal(store.listSessions({}).sessions.some((s) => s.conversationId === 'human-ui'), false);
+      assert.equal(store.getStatusSnapshot().sessions.some((s) => s.conversationId === 'human-ui'), false);
+      assert.equal(store.getDashboardSnapshot({}).sessions.some((s) => s.conversationId === 'human-ui'), false);
+    } finally {
+      store.close();
+    }
+
+    // Hook PreToolUse denies AI edit on human-protected file and glob
+    const denyDirect = await runHook('PreToolUse', {
+      conversationId: sessA,
+      workspacePaths: [ws],
+      cwd: ws,
+      toolCall: { name: 'edit_file', args: { Path: path.join(ws, 'src', 'critical.mjs') } },
+    }, dataDir);
+    assert.equal(denyDirect.json.decision, 'deny');
+    assert.ok(denyDirect.json.reason.includes('[SessionSync 文件锁拦截]'));
+    assert.ok(denyDirect.json.reason.includes('人工保护'));
+
+    const denyGlob = await runHook('PreToolUse', {
+      conversationId: sessA,
+      workspacePaths: [ws],
+      cwd: ws,
+      toolCall: { name: 'write_file', args: { Path: path.join(ws, 'docs', 'design.md') } },
+    }, dataDir);
+    assert.equal(denyGlob.json.decision, 'deny');
+
+    // Release locks via force -> PreToolUse allows edit again
+    const storeRel = openStore(dataDir);
+    try {
+      const allLocks = storeRel.listFileLocks({ channel: wsChannel }).locks;
+      for (const lck of allLocks) {
+        assert.equal(storeRel.releaseFileLocks({ lockId: lck.lockId, force: true }).releasedCount, 1);
+      }
+    } finally {
+      storeRel.close();
+    }
+
+    const allowAfter = await runHook('PreToolUse', {
+      conversationId: sessA,
+      workspacePaths: [ws],
+      cwd: ws,
+      toolCall: { name: 'edit_file', args: { Path: path.join(ws, 'src', 'critical.mjs') } },
+    }, dataDir);
+    assert.deepStrictEqual(allowAfter.json, { decision: 'allow' });
+
+    const db = new DatabaseSync(path.join(dataDir, 'sync.db'), { readOnly: true });
+    try {
+      assert.equal(db.prepare("SELECT COUNT(*) AS c FROM sessions WHERE conversation_id = 'human-ui'").get().c, 0);
+      assert.equal(db.prepare("SELECT COUNT(*) AS c FROM subscriptions WHERE conversation_id = 'human-ui'").get().c, 0);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('applyPlaybook atomically creates topic, 3 chained tasks, and urgent requireAck kickoff across all 4 playbooks with zero human-ui pollution', () => {
+    const dataDir = createTempDir('v2-playbook-');
+    const ws = path.join(createTempDir('v2-playbook-ws-'), 'PlaybookIntRepo');
+    fs.mkdirSync(ws, { recursive: true });
+    const sessA = 'conv-v2-pb-alpha';
+    const sessB = 'conv-v2-pb-beta';
+
+    const store = openStore(dataDir);
+    try {
+      const sA = store.upsertSession({ conversationId: sessA, workspace: ws, cwd: ws, alias: 'pb-backend' });
+      store.upsertSession({ conversationId: sessB, workspace: ws, cwd: ws, alias: 'pb-reviewer' });
+      const wsChannel = sA.defaultChannel;
+
+      assert.throws(() => store.applyPlaybook({ playbookId: 'invalid_pb', channel: wsChannel }), /Unknown playbookId/);
+
+      const expectedCatalog = [
+        { id: 'coder_reviewer', title: '代码实现与独立审查', goal: '实现 OAuth2 刷新' },
+        { id: 'api_contract', title: '接口契约对齐与联调', goal: '统一分页契约' },
+        { id: 'bug_triage', title: '问题定界与修复会诊', goal: '定位偶发超时' },
+        { id: 'safe_refactor', title: '模块边界划分与防冲突重构', goal: '' },
+      ];
+
+      for (const spec of expectedCatalog) {
+        // Omit memberIds on safe_refactor to verify automatic active-channel member resolution
+        const res = store.applyPlaybook({
+          playbookId: spec.id,
+          channel: wsChannel,
+          memberIds: spec.id === 'safe_refactor' ? [] : [sessA, sessB, 'human-ui'],
+          customGoal: spec.goal,
+        });
+        assert.equal(res.playbookId, spec.id);
+        assert.equal(res.channel, wsChannel);
+        assert.match(res.topic.topicId, /^t-[0-9a-f]+$/);
+        assert.equal(res.topic.createdBy, 'human-ui');
+        assert.equal(res.topic.createdByAlias, '人工调度');
+        assert.ok(res.topic.title.includes(spec.title));
+        assert.deepStrictEqual([...res.topic.memberIds].sort(), [sessA, sessB].sort());
+
+        assert.equal(res.tasks.length, 3);
+        const [t1, t2, t3] = res.tasks;
+        assert.equal(t1.priority, 'urgent');
+        assert.equal(t1.isDependencyBlocked, false);
+        assert.deepStrictEqual(t1.dependsOn, []);
+        assert.equal(t2.isDependencyBlocked, true);
+        assert.deepStrictEqual(t2.dependsOn, [t1.taskId]);
+        assert.deepStrictEqual(t2.blockingTaskIds, [t1.taskId]);
+        assert.equal(t3.isDependencyBlocked, true);
+        assert.deepStrictEqual(t3.dependsOn, [t2.taskId]);
+        assert.deepStrictEqual(t3.blockingTaskIds, [t2.taskId]);
+
+        const snap = store.getDashboardSnapshot({ topicId: res.topic.topicId });
+        const kickoff = snap.messages.find((m) => m.seq === res.kickoffSeq);
+        assert.ok(kickoff);
+        assert.equal(kickoff.senderId, 'human-ui');
+        assert.equal(kickoff.senderAlias, '人工调度');
+        assert.equal(kickoff.priority, 'urgent');
+        assert.equal(kickoff.requireAck, true);
+        assert.equal(kickoff.topicId, res.topic.topicId);
+
+        if (spec.id === 'coder_reviewer') {
+          // Completing t1 unblocks t2 while t3 stays blocked until t2 completes
+          store.updateTask({ taskId: t1.taskId, status: 'done' });
+          const afterT1 = store.listTasks({ topicId: res.topic.topicId }).tasks;
+          assert.equal(afterT1.find((t) => t.taskId === t2.taskId)?.isDependencyBlocked, false);
+          assert.equal(afterT1.find((t) => t.taskId === t3.taskId)?.isDependencyBlocked, true);
+
+          store.updateTask({ taskId: t2.taskId, status: 'done' });
+          const afterT2 = store.listTasks({ topicId: res.topic.topicId }).tasks;
+          assert.equal(afterT2.find((t) => t.taskId === t3.taskId)?.isDependencyBlocked, false);
+        }
+      }
+
+      // Custom grp:* channel auto-registers channels_meta cleanly
+      const customRes = store.applyPlaybook({
+        playbookId: 'api_contract',
+        channel: 'grp:playbook-custom',
+        memberIds: [sessA],
+        customGoal: '自定义群联调',
+      });
+      assert.equal(customRes.channel, 'grp:playbook-custom');
+      const dashCustom = store.getDashboardSnapshot({});
+      assert.ok(dashCustom.channels.some((c) => c.name === 'grp:playbook-custom'));
+      assert.equal(dashCustom.sessions.some((s) => s.conversationId === 'human-ui'), false);
+    } finally {
+      store.close();
+    }
+
+    const db = new DatabaseSync(path.join(dataDir, 'sync.db'), { readOnly: true });
+    try {
+      assert.equal(db.prepare("SELECT COUNT(*) AS c FROM sessions WHERE conversation_id = 'human-ui'").get().c, 0);
+      assert.equal(db.prepare("SELECT COUNT(*) AS c FROM subscriptions WHERE conversation_id = 'human-ui'").get().c, 0);
+      assert.equal(db.prepare("SELECT COUNT(*) AS c FROM topic_members WHERE conversation_id = 'human-ui'").get().c, 0);
+      assert.equal(db.prepare('SELECT COUNT(*) AS c FROM topics').get().c, 5);
+      assert.equal(db.prepare('SELECT COUNT(*) AS c FROM tasks').get().c, 15);
+    } finally {
+      db.close();
     }
   });
 });

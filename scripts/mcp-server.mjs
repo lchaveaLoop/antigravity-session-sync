@@ -74,7 +74,7 @@ function jsonText(obj) {
 
 const server = new SimpleMcpServer({
   name: 'session-sync-bus',
-  version: '1.0.1',
+  version: '2.0.0',
 });
 
 server.registerTool(
@@ -1490,6 +1490,151 @@ server.registerTool(
         structuredContent: {
           ok: true,
           ...res,
+          snapshot,
+        },
+      };
+    });
+  }
+);
+
+server.registerTool(
+  {
+    name: 'app_set_ui_pref',
+    description: 'Persist a CSP-safe UI preference (onboardingDismissed, collapseFileEdits, hideBlankIdleSessions) into SQLite.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        key: {
+          type: 'string',
+          enum: ['onboardingDismissed', 'collapseFileEdits', 'hideBlankIdleSessions'],
+          description: 'Preference key.',
+        },
+        value: {
+          type: 'boolean',
+          description: 'Boolean preference value.',
+        },
+      },
+      required: ['key', 'value'],
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args = {}) => {
+    return withStore((store) => {
+      const uiPrefs = store.setUiPref({
+        key: args.key,
+        value: args.value,
+      });
+      const snapshot = buildFullSnapshot(store);
+      return {
+        text: `已保存界面偏好 ${args.key}=${uiPrefs[args.key]}。`,
+        structuredContent: {
+          ok: true,
+          uiPrefs,
+          snapshot,
+        },
+      };
+    });
+  }
+);
+
+server.registerTool(
+  {
+    name: 'app_acquire_lock',
+    description: 'Acquire a human-protected file or glob lock from the Session Sync UI without creating a fake session.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        paths: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'File paths or glob patterns (e.g., "src/auth/**", "lib/store.mjs").',
+        },
+        channel: { type: 'string', description: 'Optional channel scope (infers workspace from ws:* channel if workspace omitted).' },
+        workspace: { type: 'string', description: 'Optional explicit workspace path.' },
+        mode: {
+          type: 'string',
+          enum: ['exclusive', 'advisory'],
+          description: 'Lock mode: "exclusive" blocks peer AI edits; "advisory" warns only.',
+        },
+        ttlSec: { type: 'integer', description: 'Lease duration in seconds (10-86400, default 1800).' },
+        reason: { type: 'string', description: 'Optional reason for locking.' },
+      },
+      required: ['paths'],
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args = {}) => {
+    if (!Array.isArray(args?.paths) || args.paths.length === 0) {
+      return { isError: true, text: 'app_acquire_lock requires a non-empty paths array.' };
+    }
+    return withStore((store) => {
+      const res = store.acquireFileLocks({
+        conversationId: 'human-ui',
+        ownerAlias: '人工保护',
+        workspace: resolveWorkspace(args),
+        channel: args.channel ?? null,
+        paths: args.paths,
+        mode: args.mode || 'exclusive',
+        ttlSec: args.ttlSec ?? 1800,
+        reason: args.reason ?? '',
+      });
+      const snapshot = buildFullSnapshot(store);
+      const text = res.ok
+        ? `已为人工保护锁定 ${res.acquired.length} 条路径规则（${res.acquired.map((l) => l.pathPattern).join(', ')}）。`
+        : `路径锁定冲突：${res.conflicts.map((c) => `${c.requestedPattern} 已被 ${c.ownerAlias} 锁定`).join('；')}。`;
+      return {
+        text,
+        structuredContent: {
+          ok: res.ok,
+          ...res,
+          snapshot,
+        },
+      };
+    });
+  }
+);
+
+server.registerTool(
+  {
+    name: 'app_apply_playbook',
+    description: 'Apply a 1-click collaboration playbook (creates a topic, 3 chained Kanban tasks, and an urgent kickoff message).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        playbookId: {
+          type: 'string',
+          enum: ['coder_reviewer', 'api_contract', 'bug_triage', 'safe_refactor'],
+          description: 'Playbook catalog ID.',
+        },
+        channel: { type: 'string', description: 'Target channel ID (defaults to "global").' },
+        memberIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional list of participant conversationIds.',
+        },
+        customGoal: { type: 'string', description: 'Optional custom goal appended to topic title and first task description.' },
+      },
+      required: ['playbookId'],
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args = {}) => {
+    if (typeof args?.playbookId !== 'string' || !args.playbookId.trim()) {
+      return { isError: true, text: 'app_apply_playbook requires a non-empty playbookId.' };
+    }
+    return withStore((store) => {
+      const applied = store.applyPlaybook({
+        playbookId: args.playbookId,
+        channel: args.channel ?? 'global',
+        memberIds: args.memberIds ?? [],
+        customGoal: args.customGoal ?? '',
+      });
+      const snapshot = buildFullSnapshot(store);
+      return {
+        text: `已启动协作剧本「${applied.topic.title}」(${applied.topic.topicId})，生成 ${applied.tasks.length} 个联动任务并发送置顶指令 #${applied.kickoffSeq}。`,
+        structuredContent: {
+          ok: true,
+          applied,
           snapshot,
         },
       };

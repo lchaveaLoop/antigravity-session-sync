@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.0] - 2026-12-17
+
+### Added
+
+- **Guided Onboarding, Live Diagnostics & Wakeup Modal (`ui/template.html`, `ui/app.js`, `lib/store.mjs`)**:
+  - Added topbar `⚡ 协作剧本` (`#btn-open-playbooks`) and `🧭 怎么用` (`#btn-open-guide`) buttons plus a dismissible `#onboarding-card` with live session/group diagnostics (`#onboarding-live-diag`), 3 quick-start cards, and a collapsible 4-command copyable cheat sheet (`#btn-toggle-cheatsheet`).
+  - Added CSP-safe SQLite UI preference persistence (`ui_pref:onboardingDismissed`, `ui_pref:collapseFileEdits`, `ui_pref:hideBlankIdleSessions`) via `getUiPrefs()`, `setUiPref()`, `getDashboardSnapshot().uiPrefs`, and `app_set_ui_pref`.
+  - Added `#wakeup-modal` comparing `idle` vs `watching` standby, with copyable `cli.mjs watch` startup prompt and Aux Pane `app.sendMessage` buttons (`⚡ 一键发送到当前会话开启值守` and `🚀 拉起新后台协同会话` using `_meta['com.google.antigravity/message'].target = 'new'`).
+- **One-Click Collaboration Playbooks (`applyPlaybook`, `app_apply_playbook`, `#playbook-modal`)**:
+  - Added 4 transactional collaboration playbooks (`coder_reviewer`, `api_contract`, `bug_triage`, `safe_refactor`) that atomically create a member-scoped topic, 3 dependency-chained Kanban tasks (`t1` urgent → `t2` → `t3`), and an urgent `requireAck: true` kickoff message with zero `'human-ui'` session rows.
+- **Human-Side File Protection Locks (`app_acquire_lock`, `#lock-modal`)**:
+  - Enabled human operators to acquire `exclusive` or `advisory` file/glob locks (`ownerAlias: '人工保护'`, `isHumanLock: true`) directly from `#locks-view` (`🔒 + 新增人工文件保护锁`) or `.btn-lock-file` (`🔒`) without creating a fake `'human-ui'` session, inferring `workspaceKey` from `ws:*` channels and enforcing `PreToolUse` `decision: 'deny'` against AI session edits.
+- **Humanized Session Cards, Role Presets, Timeline Folding & Drag-Drop Kanban**:
+  - Added `extractCleanTaskSummary()` and idempotent `task_summary` migration/backfill on `sessions` (`📌` task summary on cards), stripping `/cmd ` prefixes (e.g. `/swarm ...`) and ignoring `/compact`, `/clear`, `/help`, and `/status`.
+  - Added friendly channel labels (`'global'` → `🌐 全局大厅`, `'ws:...'` → `📁 <workspace>`), grouped `#sessions-list` (`🟢 在线与值守` / `⚪ 已休眠会话`), `#btn-hide-blank-idle` (`隐藏空白`), `设角色` vs `改名` with 6 one-click `.role-preset-chip` role presets, `问进度`, and `.btn-lock-file` (`🔒`).
+  - Added `#btn-fold-edits` (`折叠刷屏`) collapsing 2+ consecutive `file_edit` rows into `.file-edit-fold-card`, message quick actions (`📌 转为任务`, `💬 发起话题`), HTML5 drag-and-drop Kanban columns with `▶ 开始` / `✓ 完成` & `📣 派发`, and 5 `#composer-quick-chips` presets.
+
+### Changed
+
+- Tightened `RUNNING_STALE_SEC` from `180` to `75` seconds and updated `scripts/hook.mjs` (`PreInvocation`) so `/compact` preserves existing `taskSummary` and keeps `'idle'` sessions `'idle'`.
+- Expanded MCP tool surface from `27` to **`30` total tools** (`10` eager `sync_*` + `sync_dashboard` + `19` `_meta.ui.visibility: ["app"]` tools: adding `app_set_ui_pref`, `app_acquire_lock`, and `app_apply_playbook`).
+- Bumped `plugin.json`, `package.json`, `package-lock.json`, `scripts/mcp-server.mjs`, and `ui/app.js` versions to `2.0.0`.
+
 ## [1.0.1] - 2026-12-17
 
 ### Security & Reliability

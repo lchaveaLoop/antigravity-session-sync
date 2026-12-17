@@ -12,15 +12,15 @@ Thank you for contributing to **Session Sync**! This repository builds a zero-ru
 
 ```text
 agy-multiSession/
-├── plugin.json                 # Antigravity plugin manifest (version 1.0.1)
+├── plugin.json                 # Antigravity plugin manifest (version 2.0.0)
 ├── mcp_config.json             # MCP server declaration (10 eager sync_* tools)
 ├── hooks.json                  # 5 lifecycle hook matchers & commands
 ├── package.json                # Dev-only build/test/install scripts (NOT shipped)
 ├── lib/
-│   ├── store.mjs               # SQLite WAL engine, FTS5 trigram, locks, acks, tasks, git ctx
+│   ├── store.mjs               # SQLite WAL engine, FTS5 trigram, locks, acks, tasks, playbooks, prefs, git ctx
 │   └── mcp-stdio.mjs           # Zero-dep JSON-RPC stdio server (NDJSON + Content-Length)
 ├── scripts/
-│   ├── mcp-server.mjs          # 10 agent tools + sync_dashboard + 16 app_* tools
+│   ├── mcp-server.mjs          # 10 agent tools + sync_dashboard + 19 app_* tools (30 total)
 │   ├── hook.mjs                # SessionStart / PreInvocation / PreToolUse / PostToolUse / Stop
 │   ├── cli.mjs                 # Diagnostics, send, clear-channel, watch, search, locks, tasks
 │   ├── build-ui.mjs            # Dev-only esbuild bundler -> dist/dashboard.html
@@ -89,7 +89,7 @@ npm run install:plugin
 `dist/dashboard.html` runs inside a strict MCP Apps sandbox (`text/html;profile=mcp-app`):
 
 1. **Zero external network dependencies**: `scripts/build-ui.mjs` fails the build if `dist/dashboard.html` contains `<script src=...>` or `<link rel="stylesheet" href=...>` or exceeds `512 KiB`. All CSS, JS, and `@modelcontextprotocol/ext-apps` code must be inlined.
-2. **Forbidden browser APIs**: Do NOT use `localStorage`, `sessionStorage`, `IndexedDB`, `window.confirm()`, `window.prompt()`, or `alert()`. Use inline confirmations and app tools instead.
+2. **Forbidden browser APIs**: Do NOT use `localStorage`, `sessionStorage`, `IndexedDB`, `window.confirm()`, `window.prompt()`, or `alert()`. Use inline confirmations and app tools (`app_set_ui_pref`, etc.) instead.
 3. **XSS-safe DOM rendering**: Never inject untrusted message, session, topic, lock, or task strings via `innerHTML` or `insertAdjacentHTML`. Build DOM nodes via `document.createElement` and `.textContent`.
 4. **SDK lifecycle order**: Register all App handlers (`ontoolinput`, `ontoolresult`, `ontoolcancelled`, `onhostcontextchanged`) **before** calling `await app.connect()`, and style exclusively through MCP App host CSS variables with clean light/dark fallbacks.
 5. **Polling & toast discipline**: Background polling (`2000ms` with in-flight guard) must never clobber open modals or active input fields. Keep `#toast-container` anchored inside `.timeline-panel` above `.composer`.

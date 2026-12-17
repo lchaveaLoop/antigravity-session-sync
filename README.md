@@ -15,28 +15,28 @@
 <a id="english-guide"></a>
 ## Overview
 
-**Session Sync** connects independent, concurrently running Antigravity conversations on the same machine through a deterministic local SQLite WAL message bus (`sync.db`), 5 Antigravity lifecycle hooks, **10 eager MCP agent tools**, **16 app-only UI RPC tools**, a **0-token standby watcher (`cli.mjs watch`)**, and an embedded single-file Chinese MCP App console (`dist/dashboard.html`). Workspace sessions auto-join isolated channels (`ws:<project>-<hash6>`), enforce advisory or blocking glob file locks before edits via `PreToolUse`, search history with SQLite FTS5 trigram indexing, track `Request -> Ack -> Done/Blocked` confirmations, and coordinate shared Kanban tasks with dependency blocking.
+**Session Sync v2.0.0** connects independent, concurrently running Antigravity conversations on the same machine through a deterministic local SQLite WAL message bus (`sync.db`), 5 Antigravity lifecycle hooks, **10 eager MCP agent tools**, **`sync_dashboard`**, **19 app-only UI RPC tools** (**30 total MCP tools**), a **0-token standby watcher (`cli.mjs watch`)**, and an embedded single-file Chinese MCP App workbench (`dist/dashboard.html`). Workspace sessions auto-join isolated channels (`ws:<project>-<hash6>`, displayed with human-friendly `📁 <project>` labels), surface clean `📌` task summaries, enforce peer and human-protected glob file locks before edits via `PreToolUse`, search history with SQLite FTS5 trigram indexing, fold noisy `file_edit` bursts, launch 1-click collaboration playbooks, and coordinate drag-and-drop Kanban tasks with dependency blocking.
 
 <a id="visual-showcase"></a>
 ## Visual Showcase
 
 | Global Full-Screen Console (`1280×800`, `global` sidebar) | Side-Pane Collaboration View (`390×760`, `aux_pane`) |
 | :---: | :---: |
-| ![Session Sync v1.0 Global Console](docs/assets/global-v1.png) | ![Session Sync v1.0 Side Pane](docs/assets/aux-v1.png) |
-| *Sessions with `⎇` Git branch/worktree badges, FTS5 search, Kanban task columns, file locks, delivery receipts & safe Markdown.* | *Compact responsive layout inside the conversation right pane (`hideFloatingComposer: true`) with zero horizontal overflow.* |
+| ![Session Sync v2.0 Global Console](docs/assets/global-v1.png) | ![Session Sync v2.0 Side Pane](docs/assets/aux-v1.png) |
+| *Human-friendly channel tabs (`🌐 全局大厅`, `📁 V2WorkbenchApp`), grouped sessions with `📌` task summaries & `⎇` Git badges, folded `file_edit` burst card, conflict alerts, and composer quick-command chips.* | *Compact responsive side pane (`侧栏协同`) with horizontal session chips, folded timeline, quick-command chips, and toast notifications anchored above `.composer` with zero horizontal overflow.* |
 
 ---
 
-## Why Session Sync v1.0?
+## Why Session Sync v2.0?
 
-| Capability | **Session Sync v1.0** | **MCP Agent Mail** | **Claude Code Agent Teams** | **Claude Squad** | **amux** |
+| Capability | **Session Sync v2.0** | **MCP Agent Mail** | **Claude Code Agent Teams** | **Claude Squad** | **amux** |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Runtime & Dependencies** | **Node.js 24 ESM + built-in `node:sqlite` WAL (0 runtime deps)** | Python / FastMCP + SQLite + Git archive | Built into Claude Code CLI runtime | Go + `tmux` + `git worktree` | Shell / `tmux` session multiplexer |
 | **IDE / Host Integration** | **Native Antigravity Hooks (`SessionStart`..`Stop`) + Dual MCP App** | Generic MCP client polling | Claude Code native sub-sessions | Terminal `tmux` panes | Terminal `tmux` panes |
-| **File Conflict Protection** | **Advisory & Blocking glob `file_locks` + `PreToolUse` deny + `PostToolUse` alert** | Advisory file reservations | Worktree / user coordination | Isolated `git worktree` per pane | Manual / `tmux` isolation |
-| **Message Injection & Idle Cost** | **`PreInvocation` auto-inject + 0-token `cli.mjs watch` wakeup** | Tool-call inbox polling | Built-in teammate messaging | Pane observation | Terminal prompt injection |
-| **Search & Structured Workflows** | **FTS5 trigram search, `ack`/`done`/`blocked`, Kanban `tasks` + `dependsOn`, member-scoped topics** | FTS5 threads & inbox search | Shared task list & mailbox | None | None |
-| **Interactive Console** | **Single-file CSP-safe MCP App (`global` + `aux_pane`, <512 KiB)** | Local web UI | Terminal output | Terminal TUI | Terminal / local UI |
+| **File Conflict Protection** | **Agent + Human-Protected (`🛡`) glob `file_locks` + `PreToolUse` deny + `PostToolUse` alert** | Advisory file reservations | Worktree / user coordination | Isolated `git worktree` per pane | Manual / `tmux` isolation |
+| **Message Injection & Idle Cost** | **`PreInvocation` auto-inject (`/compact`-safe) + 0-token `cli.mjs watch` wakeup** | Tool-call inbox polling | Built-in teammate messaging | Pane observation | Terminal prompt injection |
+| **Search & Structured Workflows** | **1-click Collaboration Playbooks, FTS5 search, `ack`/`done`/`blocked`, drag-drop Kanban + `dependsOn`, member-scoped topics** | FTS5 threads & inbox search | Shared task list & mailbox | None | None |
+| **Interactive Console** | **Human-First CSP-safe MCP App (`global` + `aux_pane`, <512 KiB) with guided onboarding & quick chips** | Local web UI | Terminal output | Terminal TUI | Terminal / local UI |
 | **Git Context Detection** | **Zero-subprocess pure-Node `.git/HEAD` & worktree detection** | Git CLI commits | Git CLI | Git CLI worktrees | Git CLI |
 
 ---
@@ -71,14 +71,22 @@ flowchart LR
     S1 -->|"tool calls"| MCP
     S2 -->|"lifecycle events"| Hooks
     Hooks -->|"read/write WAL"| DB
-    MCP -->|"10 sync_* + 16 app_* + sync_dashboard"| DB
+    MCP -->|"10 sync_* + 19 app_* + sync_dashboard (30)"| DB
     DB --- TABLES
     W -->|"heartbeat watching / WAKEUP exit"| DB
     W -->|"exits with WAKEUP payload"| S2
     APP <-->|"MCP App JSON-RPC (app_* tools)"| MCP
 ```
 
-### What's New in v1.0.0
+### What's New in v2.0.0
+
+- **Guided Onboarding & Live Diagnostics (`#onboarding-card`, `app_set_ui_pref`, `#wakeup-modal`)**: First-run dismissible onboarding banner (`收起向导` / `🧭 怎么用`, persisted in SQLite `meta` via `app_set_ui_pref`) summarizes active sessions, unnamed `sess-*` windows, and standby watchers, includes a collapsible 4-prompt copyable cheat sheet, and adds `#wakeup-modal` (`🌙 值守`) explaining `idle` vs `watching` with Aux Pane one-click dispatch (`⚡` current session / `🚀` `target: "new"` background session).
+- **1-Click Collaboration Playbooks (`app_apply_playbook`, `#playbook-modal`)**: Topbar `⚡ 协作剧本` launches 4 built-in workflows (`coder_reviewer`, `api_contract`, `bug_triage`, `safe_refactor`) that atomically create a member-scoped topic, 3 dependency-chained Kanban tasks (`t1` urgent → `t2` → `t3`), and an urgent `requireAck: true` kickoff message with zero `'human-ui'` session pollution.
+- **Human-Side File Protection Locks (`app_acquire_lock`, `#lock-modal`)**: Humans can lock files or globs (`src/auth/**`) directly from `#locks-view` (`🔒 + 新增人工文件保护锁`) or `.file-pill` `🔒` buttons (`🛡 人工保护`), inferring workspace from `ws:*` channels and enforcing `PreToolUse` `decision: "deny"` against AI edits without creating a fake session row.
+- **Humanized Session Cards, Task Summaries & Role Presets**: `extractCleanTaskSummary()` persists `task_summary` (`📌` summary on cards), strips `/cmd ` prefixes, ignores `/compact` / `/clear` / `/help` / `/status` so `/compact` preserves the prior summary and keeps `idle` sessions `idle`, and tightens `RUNNING_STALE_SEC` to `75`s. Friendly channel tabs (`🌐 全局大厅`, `📁 <project>`), grouped session lists (`🟢 在线与值守` / `⚪ 已休眠会话`), `#btn-hide-blank-idle`, and 6 one-click role preset chips (`后端开发`, `前端界面`, `架构审查`, `测试验收`, `问题排查`, `主控协调`) eliminate `sess-*` guesswork.
+- **Timeline Folding, Conversions, Drag-Drop Kanban & Quick Chips**: `#btn-fold-edits` (`折叠刷屏`) collapses 2+ consecutive `file_edit` rows into an expandable `.file-edit-fold-card`; message cards offer `📌 转为任务` and `💬 发起话题`; Kanban cards support HTML5 drag-and-drop across columns plus `▶ 开始` / `✓ 完成` and `📣 派发`; `#composer-quick-chips` provides 5 instant scheduling templates.
+
+### What's Included from v1.0.x
 
 - **Advisory & Blocking File Locks (`sync_lock`, `PreToolUse`, `PostToolUse`)**: Reserve exact files or globs (`src/auth/**`, `lib/*.mjs`) in `exclusive` or `advisory` mode with TTL lease renewal (`10..86400s`). `PreToolUse` denies conflicting `edit_file` / `write_file` / `apply_edits` / `mcp_agy-fast_fast_apply_edits` calls by peers and emits throttled `kind: "conflict"` alerts; `PostToolUse` warns when un-locked sessions touch the same file concurrently.
 - **SQLite FTS5 Trigram Search (`sync_search`, `app_search`, `cli.mjs search`)**: `messages_fts` (`tokenize='trigram'`) stays synced via SQLite triggers with idempotent backfill on pre-v1.0 databases and automatic `<3`-character `LIKE` fallback.
@@ -160,11 +168,13 @@ npm run install:plugin
 
 > **Dashboard Entrypoint Tool (`1` UI-resource tool)**: `sync_dashboard({ channel?, activeWithinMinutes?, limit? })` attaches `ui://session-sync/dashboard.html` (`text/html;profile=mcp-app`) and registers both `aux_pane` (`hideFloatingComposer: true`) and `global` Antigravity UI entrypoints.
 
-### 16 App-Only UI Tools (`_meta.ui.visibility: ["app"]`)
+### 19 App-Only UI Tools (`_meta.ui.visibility: ["app"]`)
+
+> **Total MCP Tool Surface**: **`30` tools** (`10` eager `sync_*` agent tools + `1` `sync_dashboard` UI entrypoint tool + `19` `_meta.ui.visibility: ["app"]` UI RPC tools).
 
 | Tool | Purpose | Key Arguments |
 | :--- | :--- | :--- |
-| `app_get_snapshot` | Fetch full or incremental (`sinceSeq`) dashboard state | `channel?`, `topicId?`, `sinceSeq?`, `activeWithinMinutes?`, `limit?` |
+| `app_get_snapshot` | Fetch full or incremental (`sinceSeq`) dashboard state (including `uiPrefs`) | `channel?`, `topicId?`, `sinceSeq?`, `activeWithinMinutes?`, `limit?` |
 | `app_post_message` | Dispatch `人工调度` (`human-ui`) message without creating a fake session | `message` *(req)*, `channel?`, `topicId?`, `to?`, `priority?`, `kind?`, `requireAck?`, `senderAlias?` |
 | `app_rename_session` | Rename an existing session display alias | `conversationId` *(req)*, `alias` *(req)* |
 | `app_clear_channel` | Clear messages in a channel or single topic thread | `channel?`, `topicId?`, `pruneSessions?` |
@@ -180,6 +190,9 @@ npm run install:plugin
 | `app_create_task` | Create a Kanban task via `+ 新建任务` modal | `title` *(req)*, `channel?`, `topicId?`, `description?`, `priority?`, `assigneeId?`, `dependsOn?` |
 | `app_update_task` | Move task status (`todo`/`in_progress`/`blocked`/`done`) or edit fields | `taskId` *(req)*, `title?`, `description?`, `status?`, `priority?`, `assigneeId?`, `dependsOn?` |
 | `app_delete_task` | Delete a Kanban task from the board | `taskId` *(req)* |
+| `app_set_ui_pref` | Persist CSP-safe UI preference in SQLite `meta` (`onboardingDismissed`, `collapseFileEdits`, `hideBlankIdleSessions`) | `key` *(req)*, `value` *(req)* |
+| `app_acquire_lock` | Acquire human-protected exclusive/advisory file or glob lock (`人工保护`, zero fake sessions) | `paths` *(req)*, `channel?`, `workspace?`, `mode?`, `ttlSec?`, `reason?` |
+| `app_apply_playbook` | Atomically start a collaboration playbook (`coder_reviewer`, `api_contract`, `bug_triage`, `safe_refactor`) | `playbookId` *(req)*, `channel?`, `memberIds?`, `customGoal?` |
 
 ### 5 Lifecycle Hooks (`hooks.json` + `scripts/hook.mjs`)
 
@@ -210,7 +223,22 @@ npm run install:plugin
 
 **Session Sync (`agy-multiSession`)** 是专为 **Antigravity** 打造的本机多会话显式协同插件。**运行时零外部依赖**（仅基于 Node.js 24 原生 ESM、内置 `node:sqlite` WAL 与单文件内联 MCP App），让同一台机器上并发运行的多个会话像一支配合默契的研发团队一样实时同步上下文、隔离话题讨论、锁定在编辑的文件、追踪消息确认闭环并协同推进任务看板。
 
-### v1.0.0 核心特性一览
+### v2.0.0 以人为本交互升级亮点
+
+1. **新手向导、实时诊断与值守唤醒弹窗（`#onboarding-card` / `app_set_ui_pref` / `#wakeup-modal`）**
+   - 顶栏新增 **`⚡ 协作剧本`** 与 **`🧭 怎么用`** 入口；首次进入默认展示 `#onboarding-card`，实时诊断在线/值守/未命名 `sess-*` 会话数与工作区分组，并提供可折叠的一键复制常用口令表；点击 **`收起向导`** 通过 `app_set_ui_pref` 将偏好写入 SQLite（严守 CSP 零 `localStorage`）。
+   - 空闲会话旁及向导内可点击 **`🌙 值守`** 打开 `#wakeup-modal`，清晰对比 `已空闲` 与 `值守待命` 机制；在 `aux_pane` 侧栏协同模式下支持 **`⚡ 一键发送到当前会话开启值守`** 与 **`🚀 拉起新后台协同会话`**（`target: 'new'`）。
+2. **语义化会话卡片、纯净任务摘要与一键角色预设**
+   - 后端新增 `extractCleanTaskSummary()` 与 `task_summary` 字段：自动剥离 `/swarm ` 等命令前缀提取 `📌` 任务摘要，忽略 `/compact` / `/clear` / `/help` / `/status`（`/compact` 既不会覆盖原任务摘要，也不会把 `idle` 会话误置为 `running`），并将 `RUNNING_STALE_SEC` 收紧为 `75` 秒。
+   - 频道标签语义化展示 **`🌐 全局大厅`** 与 **`📁 <项目目录名>`**（悬停保留原始 `ws:*` ID）；会话区按 **`🟢 在线与值守`** / **`⚪ 已休眠会话`** 分组并支持 **`隐藏空白`** 过滤；未设角色会话显示 **`设角色`** 按钮与 **6 个一键角色预设芯片**（`后端开发`、`前端界面`、`架构审查`、`测试验收`、`问题排查`、`主控协调`）。
+3. **一键协作剧本（`app_apply_playbook` / `#playbook-modal`）**
+   - 内置 4 套协作剧本（`coder_reviewer` 实现 + 独立审查、`api_contract` 接口契约对齐与联调、`bug_triage` 问题定界与修复会诊、`safe_refactor` 防冲突重构分工），在单事务内原子生成讨论话题、3 个带 `dependsOn` 顺序的看板任务以及置顶 `requireAck: true` 派单消息（零 `human-ui` 假会话污染）。
+4. **人工文件保护锁（`app_acquire_lock` / `#lock-modal`）**
+   - 支持在 **`文件锁`** 视图点击 **`🔒 + 新增人工文件保护锁`** 或在会话最近编辑文件旁点击 **`🔒`** 直接上锁（`🛡 人工保护`），`ws:*` 频道自动关联对应工作区，AI 会话尝试修改匹配路径时由 `PreToolUse` 直接拦截（`decision: "deny"`）。
+5. **刷屏折叠、消息转换、拖拽看板与快捷调度栏**
+   - **`折叠刷屏`**（`#btn-fold-edits`）默认将连续 2 条及以上 `file_edit` 折叠为可展开的 `.file-edit-fold-card`；普通消息支持 **`📌 转为任务`** 与 **`💬 发起话题`**；看板支持 **HTML5 拖拽换列**、`▶ 开始` / `✓ 完成` 快捷流转与 `📣 派发`；输入框上方新增 5 个 **`#composer-quick-chips`** 一键预填调度指令。
+
+### 核心能力基础（v1.0.x）
 
 1. **文件锁防冲突保护（`sync_lock` + `PreToolUse` 硬拦截 / `PostToolUse` 冲突预警）**
    - 支持精确路径与通配符 Glob（如 `src/auth/**`、`lib/*.mjs`），区分 **`exclusive`（独占拦截）** 与 **`advisory`（建议预警）** 两种模式，支持同持有者续租与 TTL 自动过期清理。

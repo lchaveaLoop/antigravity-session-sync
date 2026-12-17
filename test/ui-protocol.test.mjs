@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { after, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { normalizeWorkspaceKey } from '../lib/store.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -404,19 +405,19 @@ after(() => {
 });
 
 describe('MCP App protocol, resources, and UI tools suite', () => {
-  it('advertises resources capability, registers 10 eager agent tools + sync_dashboard + 16 app_* tools (27 total), and serves self-contained Chinese dashboard HTML', async () => {
+  it('advertises resources capability, registers 10 eager agent tools + sync_dashboard + 19 app_* tools (30 total), and serves self-contained Chinese dashboard HTML', async () => {
     const dataDir = createTempDir('ui-proto-meta-');
     const client = new McpStdioClient(dataDir, 'ndjson');
     try {
       const init = await client.initialize();
-      assert.equal(init.serverInfo?.version, '1.0.1');
+      assert.equal(init.serverInfo?.version, '2.0.0');
       assert.ok(init.capabilities && typeof init.capabilities.tools === 'object', 'capabilities.tools must be advertised');
       assert.ok(init.capabilities && typeof init.capabilities.resources === 'object', 'capabilities.resources must be advertised');
 
       const pluginJson = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'plugin.json'), 'utf8'));
       const pkgJson = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'package.json'), 'utf8'));
-      assert.equal(pluginJson.version, '1.0.1');
-      assert.equal(pkgJson.version, '1.0.1');
+      assert.equal(pluginJson.version, '2.0.0');
+      assert.equal(pkgJson.version, '2.0.0');
 
       const mcpConfig = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'mcp_config.json'), 'utf8'));
       const eagerTools = mcpConfig?.mcpServers?.bus?.tools || {};
@@ -479,14 +480,17 @@ describe('MCP App protocol, resources, and UI tools suite', () => {
         'app_create_task',
         'app_update_task',
         'app_delete_task',
+        'app_set_ui_pref',
+        'app_acquire_lock',
+        'app_apply_playbook',
       ];
       for (const appToolName of expectedAppTools) {
         const tool = byName.get(appToolName);
         assert.ok(tool, `missing app-only tool ${appToolName}`);
         assert.deepStrictEqual(tool._meta?.ui?.visibility, ['app'], `${appToolName} must set _meta.ui.visibility: ['app']`);
       }
-      assert.equal(tools.filter((t) => t.name.startsWith('app_')).length, 16, 'must expose exact 16 app_* tools');
-      assert.equal(tools.length, 27, 'must expose exact 27 tools total (10 agent + sync_dashboard + 16 app_*)');
+      assert.equal(tools.filter((t) => t.name.startsWith('app_')).length, 19, 'must expose exact 19 app_* tools');
+      assert.equal(tools.length, 30, 'must expose exact 30 tools total (10 agent + sync_dashboard + 19 app_*)');
       assert.deepStrictEqual(byName.get('app_stop_watch')?.inputSchema?.required, ['conversationId']);
 
       const listResResp = await client.request('resources/list', {});
@@ -559,6 +563,11 @@ describe('MCP App protocol, resources, and UI tools suite', () => {
       assert.ok(dash.structuredContent.channels.some((c) => c.name === 'global'), 'empty DB snapshot must include global channel');
       assert.ok(Array.isArray(dash.structuredContent.sessions));
       assert.ok(Array.isArray(dash.structuredContent.messages));
+      assert.deepStrictEqual(dash.structuredContent.uiPrefs, {
+        onboardingDismissed: false,
+        collapseFileEdits: true,
+        hideBlankIdleSessions: false,
+      });
 
       const payloadBytes = Buffer.byteLength(JSON.stringify(dash.result), 'utf8');
       assert.ok(payloadBytes < 1024 * 1024, `sync_dashboard CallToolResult must be < 1 MiB (got ${payloadBytes})`);
@@ -1675,6 +1684,294 @@ describe('v1.0.0 MCP App locks, search, acks, tasks & CLI protocol suite', () =>
       assert.equal(db.prepare("SELECT COUNT(*) AS c FROM sessions WHERE conversation_id = 'human-ui'").get().c, 0);
       assert.equal(db.prepare("SELECT COUNT(*) AS c FROM subscriptions WHERE conversation_id = 'human-ui'").get().c, 0);
       assert.equal(db.prepare("SELECT COUNT(*) AS c FROM topic_members WHERE conversation_id = 'human-ui'").get().c, 0);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe('v2.0.0 MCP App uiPrefs, human-ui locks, and collaboration playbooks protocol suite', () => {
+  it('app_set_ui_pref persists onboardingDismissed, collapseFileEdits, and hideBlankIdleSessions into getDashboardSnapshot().uiPrefs across restarts', async () => {
+    const dataDir = createTempDir('ui-proto-v2-prefs-');
+    const client1 = new McpStdioClient(dataDir, 'ndjson');
+    try {
+      await client1.initialize();
+
+      const initialSnap = await client1.callTool('app_get_snapshot', {});
+      assert.equal(initialSnap.isError, false);
+      assert.deepStrictEqual(initialSnap.structuredContent.uiPrefs, {
+        onboardingDismissed: false,
+        collapseFileEdits: true,
+        hideBlankIdleSessions: false,
+      });
+
+      const badPref = await client1.callTool('app_set_ui_pref', { key: 'unknownPref', value: true });
+      assert.equal(badPref.isError, true);
+
+      const p1 = await client1.callTool('app_set_ui_pref', { key: 'onboardingDismissed', value: true });
+      assert.equal(p1.isError, false, p1.text);
+      assert.equal(p1.structuredContent.ok, true);
+      assert.deepStrictEqual(p1.structuredContent.uiPrefs, {
+        onboardingDismissed: true,
+        collapseFileEdits: true,
+        hideBlankIdleSessions: false,
+      });
+      assert.deepStrictEqual(p1.structuredContent.snapshot.uiPrefs, p1.structuredContent.uiPrefs);
+
+      const p2 = await client1.callTool('app_set_ui_pref', { key: 'collapseFileEdits', value: false });
+      assert.equal(p2.isError, false, p2.text);
+      const p3 = await client1.callTool('app_set_ui_pref', { key: 'hideBlankIdleSessions', value: true });
+      assert.equal(p3.isError, false, p3.text);
+      assert.deepStrictEqual(p3.structuredContent.snapshot.uiPrefs, {
+        onboardingDismissed: true,
+        collapseFileEdits: false,
+        hideBlankIdleSessions: true,
+      });
+    } finally {
+      await client1.close();
+    }
+
+    // Reopen fresh MCP server process and verify SQLite meta persistence
+    const client2 = new McpStdioClient(dataDir, 'ndjson');
+    try {
+      await client2.initialize();
+      const dash = await client2.callTool('sync_dashboard', {});
+      assert.equal(dash.isError, false);
+      assert.deepStrictEqual(dash.structuredContent.uiPrefs, {
+        onboardingDismissed: true,
+        collapseFileEdits: false,
+        hideBlankIdleSessions: true,
+      });
+    } finally {
+      await client2.close();
+    }
+  });
+
+  it('app_acquire_lock (human-ui) infers workspaceKey from ws:* channel without polluting sessions and blocks AI PreToolUse edits', async () => {
+    const dataDir = createTempDir('ui-proto-v2-hlock-');
+    const ws = path.join(createTempDir('ui-proto-v2-hlock-ws-'), 'HumanLockRepo');
+    fs.mkdirSync(ws, { recursive: true });
+    const expectedWsKey = normalizeWorkspaceKey(ws);
+
+    const peerId = 'conv-v2-hlock-peer';
+    const startPeer = await runHook('SessionStart', {
+      conversationId: peerId,
+      workspacePaths: [ws],
+      cwd: ws,
+      modelName: 'pro',
+    }, dataDir);
+    const wsChannel = /channels=([^\s|]+)/.exec(assertStrictInjectSteps(startPeer, 'SessionStart hlock peer'))?.[1];
+    assert.ok(wsChannel && wsChannel.startsWith('ws:humanlockrepo-'));
+
+    const client = new McpStdioClient(dataDir, 'ndjson');
+    let humanLockId;
+    try {
+      await client.initialize();
+
+      const emptyErr = await client.callTool('app_acquire_lock', { paths: [] });
+      assert.equal(emptyErr.isError, true);
+
+      // Omit workspace intentionally so app_acquire_lock infers workspaceKey from wsChannel
+      const acqRes = await client.callTool('app_acquire_lock', {
+        channel: wsChannel,
+        paths: ['src/protected.mjs', 'config/*.json'],
+        mode: 'exclusive',
+        ttlSec: 900,
+        reason: '人工核对关键配置',
+      });
+      assert.equal(acqRes.isError, false, acqRes.text);
+      const sc = acqRes.structuredContent;
+      assert.equal(sc.ok, true);
+      assert.equal(sc.acquired.length, 2);
+
+      const lockMain = sc.acquired.find((l) => l.pathPattern === 'src/protected.mjs');
+      assert.ok(lockMain);
+      humanLockId = lockMain.lockId;
+      assert.equal(lockMain.workspaceKey, expectedWsKey);
+      assert.equal(lockMain.channel, wsChannel);
+      assert.equal(lockMain.ownerId, 'human-ui');
+      assert.equal(lockMain.ownerAlias, '人工保护');
+      assert.equal(lockMain.ownerRunState, 'running');
+      assert.equal(lockMain.isHumanLock, true);
+      assert.equal(lockMain.mode, 'exclusive');
+
+      // Zero human-ui sessions across snapshot and sync_sessions
+      assert.equal(sc.snapshot.sessions.some((s) => s.conversationId === 'human-ui'), false);
+      const syncSessRes = await client.callTool('sync_sessions', { conversationId: peerId, workspace: ws });
+      const syncSessJson = JSON.parse(syncSessRes.text);
+      assert.equal(syncSessJson.sessions.some((s) => s.conversationId === 'human-ui'), false);
+    } finally {
+      await client.close();
+    }
+
+    // AI session edit on locked file must be denied by hook.mjs PreToolUse
+    const denyOut = await runHook('PreToolUse', {
+      conversationId: peerId,
+      workspacePaths: [ws],
+      cwd: ws,
+      toolCall: { name: 'edit_file', args: { Path: path.join(ws, 'src', 'protected.mjs') } },
+    }, dataDir);
+    assert.equal(denyOut.decision, 'deny');
+    assert.ok(denyOut.reason.includes('[SessionSync 文件锁拦截]'));
+    assert.ok(denyOut.reason.includes('人工保护'));
+
+    const denyGlobOut = await runHook('PreToolUse', {
+      conversationId: peerId,
+      workspacePaths: [ws],
+      cwd: ws,
+      toolCall: { name: 'write_file', args: { Path: path.join(ws, 'config', 'prod.json') } },
+    }, dataDir);
+    assert.equal(denyGlobOut.decision, 'deny');
+
+    // Releasing human lock via app_release_lock unblocks PreToolUse
+    const client2 = new McpStdioClient(dataDir, 'ndjson');
+    try {
+      await client2.initialize();
+      const relRes = await client2.callTool('app_release_lock', { lockId: humanLockId, force: true });
+      assert.equal(relRes.isError, false, relRes.text);
+      assert.equal(relRes.structuredContent.ok, true);
+      assert.equal(relRes.structuredContent.releasedCount, 1);
+    } finally {
+      await client2.close();
+    }
+
+    const allowAfterRelease = await runHook('PreToolUse', {
+      conversationId: peerId,
+      workspacePaths: [ws],
+      cwd: ws,
+      toolCall: { name: 'edit_file', args: { Path: path.join(ws, 'src', 'protected.mjs') } },
+    }, dataDir);
+    assert.deepStrictEqual(allowAfterRelease, { decision: 'allow' });
+
+    const db = new DatabaseSync(path.join(dataDir, 'sync.db'), { readOnly: true });
+    try {
+      assert.equal(db.prepare("SELECT COUNT(*) AS c FROM sessions WHERE conversation_id = 'human-ui'").get().c, 0);
+      assert.equal(db.prepare("SELECT COUNT(*) AS c FROM subscriptions WHERE conversation_id = 'human-ui'").get().c, 0);
+      assert.equal(db.prepare("SELECT COUNT(*) AS c FROM topic_members WHERE conversation_id = 'human-ui'").get().c, 0);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('app_apply_playbook atomically creates topic, 3 dependency-chained tasks, and urgent requireAck kickoff across all 4 playbooks with zero human-ui session pollution', async () => {
+    const dataDir = createTempDir('ui-proto-v2-playbook-');
+    const ws = path.join(createTempDir('ui-proto-v2-playbook-ws-'), 'PlaybookRepo');
+    fs.mkdirSync(ws, { recursive: true });
+
+    const sessA = 'conv-pb-alpha-111';
+    const sessB = 'conv-pb-beta-222';
+    const startA = await runHook('SessionStart', { conversationId: sessA, workspacePaths: [ws], cwd: ws, modelName: 'pro' }, dataDir);
+    const wsChannel = /channels=([^\s|]+)/.exec(assertStrictInjectSteps(startA, 'SessionStart playbook A'))?.[1];
+    assert.ok(wsChannel && wsChannel.startsWith('ws:playbookrepo-'));
+    await runHook('SessionStart', { conversationId: sessB, workspacePaths: [ws], cwd: ws, modelName: 'flash' }, dataDir);
+
+    const playbooks = [
+      { id: 'coder_reviewer', title: '代码实现与独立审查', goal: '重构鉴权中间件' },
+      { id: 'api_contract', title: '接口契约对齐与联调', goal: '对齐订单分页参数' },
+      { id: 'bug_triage', title: '问题定界与修复会诊', goal: '' },
+      { id: 'safe_refactor', title: '模块边界划分与防冲突重构', goal: '拆分 SQLite 存储层' },
+    ];
+
+    const client = new McpStdioClient(dataDir, 'ndjson');
+    const createdTopicIds = [];
+    try {
+      await client.initialize();
+
+      const missingIdRes = await client.callTool('app_apply_playbook', { playbookId: '   ' });
+      assert.equal(missingIdRes.isError, true);
+
+      const unknownRes = await client.callTool('app_apply_playbook', { playbookId: 'nonexistent_playbook' });
+      assert.equal(unknownRes.isError, true);
+
+      for (const pb of playbooks) {
+        const res = await client.callTool('app_apply_playbook', {
+          playbookId: pb.id,
+          channel: wsChannel,
+          memberIds: [sessA, sessB, 'human-ui'],
+          customGoal: pb.goal,
+        });
+        assert.equal(res.isError, false, `${pb.id} failed: ${res.text}`);
+        const sc = res.structuredContent;
+        assert.equal(sc.ok, true);
+        assert.equal(sc.applied.playbookId, pb.id);
+        assert.equal(sc.applied.channel, wsChannel);
+
+        const topic = sc.applied.topic;
+        assert.ok(topic && /^t-[0-9a-f]+$/.test(topic.topicId));
+        assert.equal(topic.channel, wsChannel);
+        assert.equal(topic.status, 'open');
+        assert.equal(topic.createdBy, 'human-ui');
+        assert.equal(topic.createdByAlias, '人工调度');
+        assert.ok(topic.title.includes(pb.title));
+        if (pb.goal) {
+          assert.ok(topic.title.includes(pb.goal));
+        }
+        assert.deepStrictEqual(topic.memberIds, [sessA, sessB]);
+        createdTopicIds.push(topic.topicId);
+
+        const tasks = sc.applied.tasks;
+        assert.equal(tasks.length, 3, `${pb.id} must create exactly 3 tasks`);
+        assert.equal(tasks[0].priority, 'urgent');
+        assert.equal(tasks[0].status, 'todo');
+        assert.deepStrictEqual(tasks[0].dependsOn, []);
+        assert.equal(tasks[0].isDependencyBlocked, false);
+        assert.deepStrictEqual(tasks[0].blockingTaskIds, []);
+        if (pb.goal) {
+          assert.ok(tasks[0].description.includes(pb.goal));
+        }
+
+        assert.equal(tasks[1].status, 'todo');
+        assert.deepStrictEqual(tasks[1].dependsOn, [tasks[0].taskId]);
+        assert.equal(tasks[1].isDependencyBlocked, true);
+        assert.deepStrictEqual(tasks[1].blockingTaskIds, [tasks[0].taskId]);
+
+        assert.equal(tasks[2].status, 'todo');
+        assert.deepStrictEqual(tasks[2].dependsOn, [tasks[1].taskId]);
+        assert.equal(tasks[2].isDependencyBlocked, true);
+        assert.deepStrictEqual(tasks[2].blockingTaskIds, [tasks[1].taskId]);
+
+        // Snapshot verification
+        const snap = sc.snapshot;
+        assert.equal(snap.sessions.some((s) => s.conversationId === 'human-ui'), false);
+        const snapTasks = snap.tasks.filter((t) => t.topicId === topic.topicId);
+        assert.equal(snapTasks.length, 3);
+        assert.equal(snapTasks.find((t) => t.taskId === tasks[1].taskId)?.isDependencyBlocked, true);
+        assert.equal(snapTasks.find((t) => t.taskId === tasks[2].taskId)?.isDependencyBlocked, true);
+
+        const kickoffMsg = snap.messages.find((m) => m.seq === sc.applied.kickoffSeq);
+        assert.ok(kickoffMsg, `${pb.id} kickoff message must appear in snapshot`);
+        assert.equal(kickoffMsg.channel, wsChannel);
+        assert.equal(kickoffMsg.topicId, topic.topicId);
+        assert.equal(kickoffMsg.senderId, 'human-ui');
+        assert.equal(kickoffMsg.senderAlias, '人工调度');
+        assert.equal(kickoffMsg.priority, 'urgent');
+        assert.equal(kickoffMsg.requireAck, true);
+        for (const t of tasks) {
+          assert.ok(kickoffMsg.body.includes(t.taskId), `kickoff message must list task ${t.taskId}`);
+        }
+      }
+    } finally {
+      await client.close();
+    }
+
+    // Verify PreInvocation delivers urgent playbook kickoff messages to participant sessA
+    const preA = await runHook('PreInvocation', {
+      conversationId: sessA,
+      workspacePaths: [ws],
+      cwd: ws,
+      invocationNum: 1,
+    }, dataDir);
+    const injected = assertStrictInjectSteps(preA, 'PreInvocation receives playbook kickoff');
+    assert.ok(injected.includes('[协作剧本启动]'));
+    assert.ok(injected.includes(createdTopicIds[0]));
+
+    const db = new DatabaseSync(path.join(dataDir, 'sync.db'), { readOnly: true });
+    try {
+      assert.equal(db.prepare("SELECT COUNT(*) AS c FROM sessions WHERE conversation_id = 'human-ui'").get().c, 0);
+      assert.equal(db.prepare("SELECT COUNT(*) AS c FROM subscriptions WHERE conversation_id = 'human-ui'").get().c, 0);
+      assert.equal(db.prepare("SELECT COUNT(*) AS c FROM topic_members WHERE conversation_id = 'human-ui'").get().c, 0);
+      assert.equal(db.prepare('SELECT COUNT(*) AS c FROM topics').get().c, 4);
+      assert.equal(db.prepare('SELECT COUNT(*) AS c FROM tasks').get().c, 12);
     } finally {
       db.close();
     }

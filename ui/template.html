@@ -20,6 +20,12 @@
           <span id="summary-badge" class="summary-badge">连接中…</span>
         </div>
         <div class="toolbar-actions">
+          <button id="btn-open-playbooks" type="button" class="btn btn-xs btn-primary" title="一键发起多会话协作剧本（自动建话题与任务看板）">
+            ⚡ 协作剧本
+          </button>
+          <button id="btn-open-guide" type="button" class="btn btn-xs btn-ghost" title="查看新手向导与常用对话口令">
+            🧭 怎么用
+          </button>
           <button id="btn-auto-refresh" type="button" class="btn btn-ghost is-active" aria-pressed="true" title="切换 2 秒自动轮询">
             自动刷新
           </button>
@@ -64,6 +70,9 @@
             <span id="sessions-count" class="count-pill">0</span>
           </div>
           <div class="panel-header-actions">
+            <button id="btn-hide-blank-idle" type="button" class="btn btn-xs btn-ghost" aria-pressed="false" title="隐藏无任务摘要、未设角色且已休眠的空白会话">
+              隐藏空白
+            </button>
             <button id="btn-online-only" type="button" class="btn btn-xs btn-ghost" aria-pressed="false" title="仅显示在线会话">
               仅在线
             </button>
@@ -95,6 +104,9 @@
               <button type="button" class="kind-pill" data-kind-filter="file_edit" aria-pressed="false">文件</button>
               <button type="button" class="kind-pill" data-kind-filter="urgent" aria-pressed="false">紧急</button>
             </div>
+            <button id="btn-fold-edits" type="button" class="kind-pill is-active" aria-pressed="true" title="将连续 2 条及以上的文件变更刷屏消息折叠为一条摘要">
+              折叠刷屏
+            </button>
             <span id="timeline-meta" class="panel-meta"></span>
           </div>
         </div>
@@ -126,7 +138,61 @@
             </button>
           </div>
         </div>
-        <div id="topic-thread-header" class="topic-thread-header" hidden>
+        <div class="timeline-body-scroll">
+          <section id="onboarding-card" class="onboarding-card" hidden aria-label="新手协同向导">
+            <div class="onboarding-header">
+              <div class="onboarding-title-wrap">
+                <h3 class="onboarding-title">👋 多会话协同向导</h3>
+                <span class="onboarding-subtitle">认清窗口角色 · 0-Token 值守唤醒 · 一键协作派单</span>
+              </div>
+              <button id="btn-dismiss-onboarding" type="button" class="btn btn-xs btn-ghost">收起向导</button>
+            </div>
+            <div id="onboarding-live-diag" class="onboarding-live-diag"></div>
+            <div class="onboarding-actions-grid">
+              <div class="onboarding-step-card" data-step="1">
+                <div class="onboarding-step-title">① 设角色认窗口</div>
+                <div class="onboarding-step-desc">把 <code>sess-*</code> 改成后端/前端/审查，一眼分清窗口职责。</div>
+                <button id="btn-onboarding-rename" type="button" class="btn btn-xs btn-ghost">✏️ 给会话设角色</button>
+              </div>
+              <div class="onboarding-step-card" data-step="2">
+                <div class="onboarding-step-title">② 开启 0-Token 值守</div>
+                <div class="onboarding-step-desc">空闲窗口不会自动唤醒；开启值守后 0 Token 待命、1 秒响应。</div>
+                <div class="onboarding-step-btns">
+                  <button id="btn-onboarding-wakeup" type="button" class="btn btn-xs btn-ghost">🌙 查看唤醒/值守方法</button>
+                  <button id="btn-onboarding-watch-current" type="button" class="btn btn-xs btn-primary" hidden>⚡ 当前会话进值守</button>
+                </div>
+              </div>
+              <div class="onboarding-step-card" data-step="3">
+                <div class="onboarding-step-title">③ 一键协作剧本</div>
+                <div class="onboarding-step-desc">选好协同场景，自动建话题、生成依赖看板并置顶派发。</div>
+                <button id="btn-onboarding-playbook" type="button" class="btn btn-xs btn-primary">⚡ 打开协作剧本</button>
+              </div>
+            </div>
+            <div class="onboarding-cheatsheet">
+              <button id="btn-toggle-cheatsheet" type="button" class="btn btn-xs btn-ghost onboarding-cheatsheet-toggle" aria-expanded="false">
+                📖 常用对话口令（点一下复制） ▾
+              </button>
+              <div id="onboarding-cheatsheet-body" class="onboarding-cheatsheet-body" hidden>
+                <button type="button" class="cheat-cmd-btn" data-cheat-cmd="开启值守模式，后台待命并自动响应同步消息">
+                  <span class="cheat-cmd-label">🌙 开启值守</span>
+                  <code class="cheat-cmd-text">开启值守模式，后台待命并自动响应同步消息</code>
+                </button>
+                <button type="button" class="cheat-cmd-btn" data-cheat-cmd="加入协同频道 api-sync 并把我的角色设为后端开发">
+                  <span class="cheat-cmd-label">🏷 入群设角色</span>
+                  <code class="cheat-cmd-text">加入协同频道 api-sync 并把我的角色设为后端开发</code>
+                </button>
+                <button type="button" class="cheat-cmd-btn" data-cheat-cmd="修改代码前先用 sync_lock 独占锁定对应目录防止冲突">
+                  <span class="cheat-cmd-label">🔒 改前锁目录</span>
+                  <code class="cheat-cmd-text">修改代码前先用 sync_lock 独占锁定对应目录防止冲突</code>
+                </button>
+                <button type="button" class="cheat-cmd-btn" data-cheat-cmd="查看当前频道的任务看板并认领待办任务">
+                  <span class="cheat-cmd-label">📋 认领看板任务</span>
+                  <code class="cheat-cmd-text">查看当前频道的任务看板并认领待办任务</code>
+                </button>
+              </div>
+            </div>
+          </section>
+          <div id="topic-thread-header" class="topic-thread-header" hidden>
           <div class="topic-thread-main">
             <button id="btn-back-to-topics" type="button" class="btn btn-xs btn-ghost" title="返回频道话题列表">
               ← 返回话题
@@ -197,13 +263,25 @@
               <button type="button" class="kind-pill" data-task-status-filter="done" aria-pressed="false">已完成</button>
             </div>
           </div>
+          <div id="tasks-empty-banner" class="tasks-empty-banner" hidden>
+            <span class="panel-meta">当前范围暂无协同任务，可直接新建或用协作剧本批量生成：</span>
+            <div class="tasks-empty-actions">
+              <button type="button" class="btn btn-xs btn-primary btn-empty-new-task">+ 新建任务</button>
+              <button type="button" class="btn btn-xs btn-ghost btn-empty-playbook">⚡ 从协作剧本一键生成</button>
+            </div>
+          </div>
           <div id="tasks-list" class="tasks-list"></div>
         </div>
         <div id="locks-view" class="locks-view" hidden>
+          <div class="locks-toolbar">
+            <span class="panel-meta">人工保护锁可防止 AI 会话误改核心目录或文件</span>
+            <button id="btn-new-lock" type="button" class="btn btn-xs btn-primary">🔒 + 新增人工文件保护锁</button>
+          </div>
           <div id="locks-list" class="locks-list"></div>
         </div>
         <div id="timeline-scroll" class="timeline-scroll">
           <div id="timeline-list" class="timeline-list"></div>
+        </div>
         </div>
         <div id="toast-container" class="toast-container" aria-live="polite"></div>
       </section>
@@ -256,6 +334,14 @@
       <div id="composer-delivery-hint" class="composer-delivery-hint" hidden>
         <span id="composer-delivery-hint-text" class="composer-delivery-hint-text"></span>
         <button id="btn-copy-watch-cmd" type="button" class="btn btn-xs btn-ghost" hidden>复制值守口令</button>
+      </div>
+
+      <div id="composer-quick-chips" class="composer-quick-chips" aria-label="快捷调度指令">
+        <button type="button" class="quick-chip-btn" data-quick-chip="progress">📋 问进度</button>
+        <button type="button" class="quick-chip-btn" data-quick-chip="review">🔍 请求交叉审查</button>
+        <button type="button" class="quick-chip-btn" data-quick-chip="contract">🤝 对齐接口</button>
+        <button type="button" class="quick-chip-btn" data-quick-chip="lock">🔒 提醒锁文件</button>
+        <button type="button" class="quick-chip-btn" data-quick-chip="verify">✅ 请求验收</button>
       </div>
 
       <div class="composer-input-row">
@@ -396,6 +482,136 @@
         <div class="modal-actions">
           <button id="btn-cancel-members" type="button" class="btn btn-xs btn-ghost">取消</button>
           <button id="btn-submit-members" type="button" class="btn btn-xs btn-primary">保存成员</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="wakeup-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="wakeup-modal-title">
+      <div class="modal-card modal-card-wide">
+        <div class="modal-header">
+          <h3 id="wakeup-modal-title" class="modal-title">如何让空闲会话自动响应调度？</h3>
+          <button id="btn-close-wakeup-modal" type="button" class="btn btn-xs btn-ghost">关闭</button>
+        </div>
+        <div id="wakeup-modal-target-hint" class="wakeup-target-hint" hidden></div>
+        <div class="wakeup-compare-grid">
+          <div class="wakeup-state-box is-idle">
+            <div class="wakeup-state-title">⚪ 已空闲（idle）</div>
+            <div class="wakeup-state-desc">会话回合已结束且未值守。新消息会先排队保存，不会自动唤醒执行。</div>
+          </div>
+          <div class="wakeup-state-box is-watching">
+            <div class="wakeup-state-title">🌙 值守待命（watching）</div>
+            <div class="wakeup-state-desc">运行 <code>cli.mjs watch</code> 0-Token 休眠守候，收到同步消息约 1 秒内自动唤醒。</div>
+          </div>
+        </div>
+        <div class="modal-field">
+          <label class="modal-label" for="wakeup-command-text">发送给目标会话的值守启动口令</label>
+          <textarea id="wakeup-command-text" class="modal-textarea" readonly rows="2"></textarea>
+        </div>
+        <div id="wakeup-aux-actions" class="wakeup-aux-actions" hidden>
+          <button id="btn-wakeup-send-current" type="button" class="btn btn-xs btn-primary">⚡ 一键发送到当前会话开启值守</button>
+          <button id="btn-wakeup-spawn-new" type="button" class="btn btn-xs btn-ghost">🚀 拉起新后台协同会话</button>
+        </div>
+        <div class="modal-actions">
+          <button id="btn-copy-wakeup-cmd" type="button" class="btn btn-xs btn-primary">📋 复制值守口令</button>
+          <button id="btn-done-wakeup-modal" type="button" class="btn btn-xs btn-ghost">完成</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="playbook-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="playbook-modal-title">
+      <div class="modal-card modal-card-wide">
+        <div class="modal-header">
+          <h3 id="playbook-modal-title" class="modal-title">⚡ 一键启动协作剧本</h3>
+          <button id="btn-close-playbook-modal" type="button" class="btn btn-xs btn-ghost">关闭</button>
+        </div>
+        <p class="modal-hint">选择典型多人协作模板，一键生成话题线程、3 个带依赖顺序的看板任务与置顶派单：</p>
+        <div id="playbook-scenarios" class="playbook-scenarios-grid" role="radiogroup" aria-label="协作剧本场景">
+          <button type="button" class="playbook-card is-selected" data-playbook-id="coder_reviewer" aria-pressed="true">
+            <span class="playbook-card-title">🔍 实现 + 独立审查</span>
+            <span class="playbook-card-desc">锁定目标文件完成核心实现 → 独立走查边界与安全风险 → 闭环验证</span>
+          </button>
+          <button type="button" class="playbook-card" data-playbook-id="api_contract" aria-pressed="false">
+            <span class="playbook-card-title">🤝 接口契约对齐与联调</span>
+            <span class="playbook-card-desc">对齐接口字段与错误码契约 → 并行实现与自测 → 端到端联调验收</span>
+          </button>
+          <button type="button" class="playbook-card" data-playbook-id="bug_triage" aria-pressed="false">
+            <span class="playbook-card-title">🩺 问题定界与修复会诊</span>
+            <span class="playbook-card-desc">提取失败日志与最小复现 → 定位根因实现修复补丁 → 补充回归测试</span>
+          </button>
+          <button type="button" class="playbook-card" data-playbook-id="safe_refactor" aria-pressed="false">
+            <span class="playbook-card-title">🛡 防冲突重构分工</span>
+            <span class="playbook-card-desc">认领模块并调用 sync_lock 上锁 → 边界内独立重构单测 → 解锁全量回归</span>
+          </button>
+        </div>
+        <div class="modal-field-row">
+          <div class="modal-field">
+            <label class="modal-label" for="select-playbook-channel">目标频道</label>
+            <select id="select-playbook-channel" class="modal-input"></select>
+          </div>
+          <div class="modal-field">
+            <label class="modal-label" for="input-playbook-goal">协作目标（可选）</label>
+            <input id="input-playbook-goal" type="text" class="modal-input" maxlength="100" placeholder="例如：OAuth2 令牌轮换重构与审查" autocomplete="off">
+          </div>
+        </div>
+        <div class="modal-field">
+          <span class="modal-label">参与会话成员（默认自动包含当前频道或在线会话）</span>
+          <div id="playbook-modal-members" class="modal-members-list"></div>
+        </div>
+        <label id="chk-playbook-spawn-new-wrap" class="topic-resolve-check" hidden>
+          <input id="chk-playbook-spawn-new" type="checkbox">
+          <span>同时拉起新后台协同会话并推送本次剧本任务（Aux Pane）</span>
+        </label>
+        <div class="modal-actions">
+          <button id="btn-cancel-playbook" type="button" class="btn btn-xs btn-ghost">取消</button>
+          <button id="btn-submit-playbook" type="button" class="btn btn-xs btn-primary">🚀 一键启动协作流</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="lock-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="lock-modal-title">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h3 id="lock-modal-title" class="modal-title">🛡 新增人工文件保护锁</h3>
+          <button id="btn-close-lock-modal" type="button" class="btn btn-xs btn-ghost">关闭</button>
+        </div>
+        <p class="modal-hint">以人工保护身份锁定核心目录或文件；独占模式下 AI 会话尝试修改将被 Hook 自动拦截。</p>
+        <div class="modal-field">
+          <label class="modal-label" for="input-lock-paths">锁定路径 / Glob 模式（多个用逗号分隔）</label>
+          <input id="input-lock-paths" type="text" class="modal-input" placeholder="例如：src/auth/**, package.json" autocomplete="off">
+        </div>
+        <div id="lock-quick-files-wrap" class="modal-field" hidden>
+          <span class="modal-label">快速选择近期活跃文件</span>
+          <div id="lock-quick-files" class="lock-quick-files"></div>
+        </div>
+        <div class="modal-field-row">
+          <div class="modal-field">
+            <label class="modal-label" for="select-lock-mode">保护模式</label>
+            <select id="select-lock-mode" class="modal-input">
+              <option value="exclusive">独占拦截（禁止 AI 修改）</option>
+              <option value="advisory">建议预警（仅发冲突提醒）</option>
+            </select>
+          </div>
+          <div class="modal-field">
+            <label class="modal-label" for="select-lock-ttl">有效时长</label>
+            <select id="select-lock-ttl" class="modal-input">
+              <option value="600">10 分钟</option>
+              <option value="1800" selected>30 分钟</option>
+              <option value="3600">1 小时</option>
+              <option value="14400">4 小时</option>
+            </select>
+          </div>
+        </div>
+        <div class="modal-field">
+          <label class="modal-label" for="select-lock-channel">所属频道（用于关联工作区）</label>
+          <select id="select-lock-channel" class="modal-input"></select>
+        </div>
+        <div class="modal-field">
+          <label class="modal-label" for="input-lock-reason">锁保护原因（可选）</label>
+          <input id="input-lock-reason" type="text" class="modal-input" maxlength="240" placeholder="例如：核心模块人工冻结，禁止并发修改" autocomplete="off">
+        </div>
+        <div class="modal-actions">
+          <button id="btn-cancel-lock" type="button" class="btn btn-xs btn-ghost">取消</button>
+          <button id="btn-submit-lock" type="button" class="btn btn-xs btn-primary">🛡 确认上锁</button>
         </div>
       </div>
     </div>

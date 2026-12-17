@@ -36,6 +36,13 @@ const V1_ARTIFACT_DIR = path.join(
   'brain',
   '8cd20bdc-c0ae-42f6-acce-4c5015cb5f40'
 );
+const V2_ARTIFACT_DIR = path.join(
+  os.homedir(),
+  '.gemini',
+  'antigravity',
+  'brain',
+  'b1355473-f0cd-4fa8-a906-2170b5e510ce'
+);
 
 function syncScreenshotCopyToBrain(srcPath, filename, brainDir = V1_ARTIFACT_DIR) {
   const brainRoot = path.join(os.homedir(), '.gemini', 'antigravity', 'brain');
@@ -96,7 +103,7 @@ function findStrayBrowserPidsForProfiles(profileDirs) {
         return normalizedProfiles.some((dir) => cmd.includes(dir));
       })
       .map((r) => Number(r.ProcessId))
-      .filter((pid) => Number.isFinite(pid) && pid > 0);
+      .filter((pid) => Number.isFinite(pid) && pid > 0 && isPidAlive(pid));
   } catch {
     return [];
   }
@@ -149,7 +156,7 @@ function findStrayWatchPids(dataDir) {
         return cmd.includes('cli.mjs') && cmd.includes('watch') && cmd.includes(normDir);
       })
       .map((r) => Number(r.ProcessId))
-      .filter((pid) => Number.isFinite(pid) && pid > 0);
+      .filter((pid) => Number.isFinite(pid) && pid > 0 && isPidAlive(pid));
   } catch {
     return [];
   }
@@ -1010,9 +1017,11 @@ class CdpBrowser {
     this.closed = true;
     activeCleanups.delete(this);
 
+    let closeRequested = false;
     try {
       if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-        await Promise.race([this.call('Browser.close').catch(() => {}), sleep(1000)]);
+        closeRequested = true;
+        await Promise.race([this.call('Browser.close').catch(() => {}), sleep(2000)]);
       }
     } catch {
       // Ignore close errors
@@ -1023,22 +1032,20 @@ class CdpBrowser {
       // Ignore ws close errors
     }
 
-    const exited = await new Promise((resolve) => {
-      if (this.chromeProc.exitCode !== null) {
-        resolve(true);
-        return;
-      }
-      const timer = setTimeout(() => resolve(false), 1500);
-      this.chromeProc.once('close', () => {
-        clearTimeout(timer);
-        resolve(true);
+    let exited = this.chromeProc.exitCode !== null;
+    if (!exited && closeRequested) {
+      exited = await new Promise((resolve) => {
+        if (this.chromeProc.exitCode !== null) {
+          resolve(true);
+          return;
+        }
+        const timer = setTimeout(() => resolve(false), 3500);
+        this.chromeProc.once('close', () => {
+          clearTimeout(timer);
+          resolve(true);
+        });
       });
-      try {
-        this.chromeProc.kill();
-      } catch {
-        // Ignore
-      }
-    });
+    }
 
     if (!exited) {
       forceKillProcessTree(this.chromeProc.pid);
@@ -1532,10 +1539,10 @@ describe('Headless Chrome CDP E2E suite (Global View + Aux Pane)', () => {
         );
         assert.equal(await globalSurface.evalApp('document.querySelectorAll("#timeline-list .msg-card").length'), 4);
 
-        // Click .badge-channel on #global message -> switches channel tab to global; then switch back to __all__
+        // Click .badge-channel on global message -> switches channel tab to global; then switch back to __all__
         await globalSurface.clickElement(
-          `Array.from(document.querySelectorAll('#timeline-list .badge-channel')).find((el) => el.textContent === '#global')`,
-          'click .badge-channel #global'
+          `document.querySelector('#timeline-list .badge-channel[data-channel="global"]')`,
+          'click .badge-channel global'
         );
         assert.equal(
           await globalSurface.evalApp('document.querySelector(".channel-tab.is-active")?.dataset?.channel'),
@@ -3609,6 +3616,709 @@ describe('Headless Chrome CDP E2E suite (Global View + Aux Pane)', () => {
 
     assert.equal(fs.existsSync(path.join(docsAssetsDir, 'global-v1.png')), true, 'docs/assets/global-v1.png must exist');
     assert.equal(fs.existsSync(path.join(docsAssetsDir, 'aux-v1.png')), true, 'docs/assets/aux-v1.png must exist');
+  });
+
+  it('verifies v2.0.0 Human-First UX E2E (onboarding, role presets, folding, playbooks, drag-drop Kanban, human locks, wakeup modal) across Global (1280x800) & Aux (390x760)', async () => {
+    const dataDir = createTempDir('e2e-v2-db-');
+    const wsParent = createTempDir('e2e-v2-ws-');
+    const wsDir = path.join(wsParent, 'V2WorkbenchApp');
+    fs.mkdirSync(path.join(wsDir, 'src', 'auth'), { recursive: true });
+    fs.mkdirSync(path.join(wsDir, 'src', 'api'), { recursive: true });
+    fs.mkdirSync(path.join(wsDir, '.git'), { recursive: true });
+    fs.writeFileSync(path.join(wsDir, '.git', 'HEAD'), 'ref: refs/heads/feat/v2-workbench\n', 'utf8');
+
+    const sessUnnamed = 'conv-v2-unnamed-111111';
+    const sessIdle = 'conv-v2-idle-222222';
+    const sessReviewer = 'conv-v2-review-333333';
+
+    const startUnnamed = await runHook(
+      'SessionStart',
+      { conversationId: sessUnnamed, workspacePaths: [wsDir], cwd: wsDir, modelName: 'pro' },
+      dataDir
+    );
+    const startText = assertStrictInjectSteps(startUnnamed, 'v2 SessionStart unnamed');
+    const wsChannel = /channels=([^\s|]+)/.exec(startText)?.[1];
+    assert.ok(wsChannel && wsChannel.startsWith('ws:v2workbenchapp-'), `expected ws channel, got ${wsChannel}`);
+
+    await runHook(
+      'SessionStart',
+      { conversationId: sessIdle, workspacePaths: [wsDir], cwd: wsDir, modelName: 'flash' },
+      dataDir
+    );
+    await runHook(
+      'SessionStart',
+      { conversationId: sessReviewer, workspacePaths: [wsDir], cwd: wsDir, modelName: 'pro' },
+      dataDir
+    );
+
+    const mcpClient = new McpStdioClient(dataDir);
+    let hostServer = null;
+    let browser = null;
+    let browserPid = null;
+    let browserUserDataDir = '';
+
+    const docsAssetsDir = path.join(PLUGIN_ROOT, 'docs', 'assets');
+    const onboardingScreenshotPath = getArtifactScreenshotPath('v2-onboarding.png', V2_ARTIFACT_DIR);
+    const playbookScreenshotPath = getArtifactScreenshotPath('v2-playbook-modal.png', V2_ARTIFACT_DIR);
+    const globalScreenshotPath = process.env.CI
+      ? getArtifactScreenshotPath('global-v1.png', V2_ARTIFACT_DIR)
+      : path.join(docsAssetsDir, 'global-v1.png');
+    const auxScreenshotPath = process.env.CI
+      ? getArtifactScreenshotPath('aux-v1.png', V2_ARTIFACT_DIR)
+      : path.join(docsAssetsDir, 'aux-v1.png');
+    const dbPath = path.join(dataDir, 'sync.db');
+
+    try {
+      await mcpClient.initialize();
+
+      // Keep sessUnnamed as sess-* initially; set readable aliases on idle & reviewer peers
+      await mcpClient.callTool('sync_join', {
+        conversationId: sessIdle,
+        workspace: wsDir,
+        channel: wsChannel,
+        alias: 'frontend',
+      });
+      await mcpClient.callTool('sync_join', {
+        conversationId: sessReviewer,
+        workspace: wsDir,
+        channel: wsChannel,
+        alias: 'reviewer',
+      });
+
+      // Set taskSummary via real PreInvocation hooks (including /swarm stripping & /compact preservation)
+      await runHook(
+        'PreInvocation',
+        {
+          conversationId: sessUnnamed,
+          workspacePaths: [wsDir],
+          cwd: wsDir,
+          invocationNum: 1,
+          lastUserInput: '/swarm 修复 OAuth2 令牌轮换与接口契约校验',
+        },
+        dataDir
+      );
+      await runHook(
+        'PreInvocation',
+        {
+          conversationId: sessReviewer,
+          workspacePaths: [wsDir],
+          cwd: wsDir,
+          invocationNum: 1,
+          lastUserInput: '独立走查并发文件锁与边界异常处理',
+        },
+        dataDir
+      );
+      await runHook(
+        'PreInvocation',
+        {
+          conversationId: sessIdle,
+          workspacePaths: [wsDir],
+          cwd: wsDir,
+          invocationNum: 1,
+          lastUserInput: '构建多会话协同任务看板与快捷指令栏',
+        },
+        dataDir
+      );
+
+      // Transition sessIdle to idle via Stop, then run /compact and assert taskSummary & idle state remain preserved
+      const stopIdleOut = await runHook(
+        'Stop',
+        { conversationId: sessIdle, workspacePaths: [wsDir], cwd: wsDir, terminationReason: 'NO_TOOL_CALL' },
+        dataDir
+      );
+      assert.deepStrictEqual(stopIdleOut, {}, 'Idle Stop hook must return {}');
+
+      const compactPreOut = await runHook(
+        'PreInvocation',
+        {
+          conversationId: sessIdle,
+          workspacePaths: [wsDir],
+          cwd: wsDir,
+          invocationNum: 2,
+          lastUserInput: '/compact',
+        },
+        dataDir
+      );
+      assert.deepStrictEqual(compactPreOut, {}, '/compact with no unread messages must return {}');
+
+      const statusRes = await runNodeScript([CLI_SCRIPT, 'status', '--data-dir', dataDir], { dataDir });
+      assert.equal(statusRes.code, 0);
+      const statusSnap = JSON.parse(statusRes.stdout.trim() || '{}');
+      const idleStatusEntry = statusSnap.sessions?.find((s) => s.conversationId === sessIdle);
+      assert.equal(idleStatusEntry?.runState, 'idle', '/compact must keep idle session in idle state');
+      assert.equal(
+        idleStatusEntry?.taskSummary,
+        '构建多会话协同任务看板与快捷指令栏',
+        '/compact must preserve prior taskSummary'
+      );
+
+      // Seed 1 collab message + 4 consecutive file_edit rows in wsChannel + 1 global message
+      await mcpClient.callTool('sync_publish', {
+        conversationId: sessReviewer,
+        workspace: wsDir,
+        channel: wsChannel,
+        message: '接口规范与锁边界已明确，可开始实现核心模块',
+        kind: 'msg',
+        priority: 'normal',
+      });
+
+      for (const relFile of ['src/auth/token.ts', 'src/api/routes.ts', 'src/api/validator.ts', 'src/config.json']) {
+        await runHook(
+          'PostToolUse',
+          {
+            conversationId: sessUnnamed,
+            workspacePaths: [wsDir],
+            cwd: wsDir,
+            toolCall: {
+              name: 'edit_file',
+              args: { Path: path.join(wsDir, ...relFile.split('/')) },
+            },
+          },
+          dataDir
+        );
+      }
+
+      await mcpClient.callTool('sync_publish', {
+        conversationId: sessReviewer,
+        workspace: wsDir,
+        channel: 'global',
+        message: '全局公告：发布前请确认关键目录已上人工保护锁',
+        kind: 'msg',
+        priority: 'normal',
+      });
+
+      hostServer = await startMockHostServer(mcpClient);
+      browser = await CdpBrowser.launch();
+      browserPid = browser.chromeProc.pid;
+      browserUserDataDir = browser.userDataDir;
+
+      // =========================================================================
+      // PART 1: Global View (1280x800) - Onboarding, Presets, Fold, Playbook, Drag-Drop, Human Lock
+      // =========================================================================
+      const globalSurface = await browser.openHostSurface({
+        url: `${hostServer.baseUrl}/host?mode=global`,
+        width: 1280,
+        height: 800,
+      });
+
+      try {
+        globalSurface.assertZeroErrors('v2 global initial load');
+
+        await globalSurface.waitFor(
+          `document.querySelectorAll('#sessions-list .session-card').length === 3`,
+          { message: 'Expected 3 seeded sessions in v2 Global View' }
+        );
+
+        // 1. Onboarding Card visible with live diagnostic & copyable cheat sheet
+        const onboardingInit = await globalSurface.evalApp(`({
+          hidden: document.getElementById('onboarding-card')?.hidden,
+          diag: document.getElementById('onboarding-live-diag')?.textContent?.trim() || '',
+          cheatHidden: document.getElementById('onboarding-cheatsheet-body')?.hidden,
+          cheatCount: document.querySelectorAll('#onboarding-cheatsheet-body .cheat-cmd-btn').length,
+          overflowOk: document.documentElement.scrollWidth <= window.innerWidth + 2,
+        })`);
+        assert.equal(onboardingInit.hidden, false, '#onboarding-card must be visible on first load');
+        assert.ok(onboardingInit.diag.includes('共 3 个会话'), `Expected live count in diag, got: ${onboardingInit.diag}`);
+        assert.ok(onboardingInit.diag.includes('待设角色 1'), `Expected unnamed count in diag, got: ${onboardingInit.diag}`);
+        assert.equal(onboardingInit.cheatHidden, true);
+        assert.equal(onboardingInit.cheatCount, 4);
+        assert.equal(onboardingInit.overflowOk, true);
+
+        await globalSurface.clickSelector('#btn-toggle-cheatsheet');
+        await globalSurface.waitFor(
+          `document.getElementById('onboarding-cheatsheet-body')?.hidden === false`,
+          { message: 'Cheat sheet must expand when clicked' }
+        );
+        await globalSurface.captureScreenshot(onboardingScreenshotPath);
+
+        // Click first cheat sheet command -> clipboard toast or #markdown-modal fallback
+        await globalSurface.clickSelector('#onboarding-cheatsheet-body .cheat-cmd-btn');
+        const cheatOutcome = await globalSurface.waitFor(
+          `(() => {
+            const modal = document.getElementById('markdown-modal');
+            if (modal && !modal.hidden) {
+              return { kind: 'modal', text: document.getElementById('markdown-modal-text').value };
+            }
+            const toast = Array.from(document.querySelectorAll('#toast-container .toast'))
+              .map((t) => t.textContent)
+              .find((t) => t.includes('已复制'));
+            if (toast) return { kind: 'clipboard', text: toast };
+            return null;
+          })()`,
+          { message: 'Clicking cheat command must copy or open fallback modal' }
+        );
+        if (cheatOutcome.kind === 'modal') {
+          assert.ok(cheatOutcome.text.includes('开启值守模式'));
+          await globalSurface.clickSelector('#btn-close-modal');
+          assert.equal(await globalSurface.evalApp('document.getElementById("markdown-modal").hidden'), true);
+        }
+
+        // Dismiss onboarding via 收起向导 (app_set_ui_pref), verify hidden + DB persistence, reopen via 🧭 怎么用
+        await globalSurface.clickSelector('#btn-dismiss-onboarding');
+        await globalSurface.waitFor(
+          `document.getElementById('onboarding-card')?.hidden === true`,
+          { message: 'Clicking 收起向导 must hide #onboarding-card' }
+        );
+
+        const afterDismissLog = await globalSurface.getHostLog();
+        const prefCall = afterDismissLog.toolCalls.find((c) => c.name === 'app_set_ui_pref');
+        assert.deepStrictEqual(prefCall?.arguments, { key: 'onboardingDismissed', value: true });
+
+        const dbPrefCheck = new DatabaseSync(dbPath, { readOnly: true, timeout: 5000 });
+        try {
+          const row = dbPrefCheck.prepare("SELECT value FROM meta WHERE key = 'ui_pref:onboardingDismissed'").get();
+          assert.equal(row?.value, 'true', 'onboardingDismissed preference must persist in SQLite meta');
+        } finally {
+          dbPrefCheck.close();
+        }
+
+        await globalSurface.clickSelector('#btn-open-guide');
+        await globalSurface.waitFor(
+          `document.getElementById('onboarding-card')?.hidden === false`,
+          { message: 'Clicking 🧭 怎么用 must reopen #onboarding-card' }
+        );
+        await globalSurface.clickSelector('#btn-open-guide');
+        await globalSurface.waitFor(
+          `document.getElementById('onboarding-card')?.hidden === true`,
+          { message: 'Clicking 🧭 怎么用 again must collapse #onboarding-card cleanly' }
+        );
+
+        // 2. Friendly workspace tab label, 📌 task summary, 设角色 -> 1-click Role Preset chip (后端开发)
+        const labelsAndSummaries = await globalSurface.evalApp(`({
+          globalTabLabel: document.querySelector('.channel-tab[data-channel="global"] .tab-name')?.textContent?.trim(),
+          wsTabLabel: document.querySelector('.channel-tab[data-channel=${JSON.stringify(wsChannel)}] .tab-name')?.textContent?.trim(),
+          unnamedSummary: document.querySelector('#sessions-list [data-session-id="${sessUnnamed}"] .session-task-summary')?.textContent?.trim(),
+          idleSummary: document.querySelector('#sessions-list [data-session-id="${sessIdle}"] .session-task-summary')?.textContent?.trim(),
+          idleBadge: document.querySelector('#sessions-list [data-session-id="${sessIdle}"] .status-badge')?.textContent?.trim(),
+          unnamedRenameBtn: Array.from(document.querySelectorAll('#sessions-list [data-session-id="${sessUnnamed}"] button'))
+            .find((b) => b.textContent.trim() === '设角色' || b.textContent.trim() === '改名')?.textContent?.trim(),
+          groupHeaders: Array.from(document.querySelectorAll('#sessions-list .sessions-group-header')).map((e) => e.textContent.trim()),
+        })`);
+        assert.equal(labelsAndSummaries.globalTabLabel, '🌐 全局大厅');
+        assert.equal(labelsAndSummaries.wsTabLabel, '📁 V2WorkbenchApp');
+        assert.equal(labelsAndSummaries.wsTabLabel.includes('#ws:'), false, 'Tab label must not expose raw cryptic hash');
+        assert.ok(labelsAndSummaries.unnamedSummary.includes('📌 修复 OAuth2 令牌轮换与接口契约校验'));
+        assert.ok(labelsAndSummaries.idleSummary.includes('📌 构建多会话协同任务看板与快捷指令栏'));
+        assert.equal(labelsAndSummaries.idleBadge, '已空闲');
+        assert.equal(labelsAndSummaries.unnamedRenameBtn, '设角色');
+        assert.ok(labelsAndSummaries.groupHeaders.some((h) => h.includes('在线与值守')));
+        assert.ok(labelsAndSummaries.groupHeaders.some((h) => h.includes('已休眠会话')));
+
+        await globalSurface.clickElement(
+          `Array.from(document.querySelectorAll('#sessions-list [data-session-id="${sessUnnamed}"] button')).find((b) => b.textContent.trim() === '设角色')`,
+          'click 设角色'
+        );
+        await globalSurface.waitFor(
+          `document.querySelectorAll('#sessions-list [data-session-id="${sessUnnamed}"] .role-preset-chip').length === 6`,
+          { message: 'Role preset chips must appear inside rename form' }
+        );
+        await globalSurface.clickElement(
+          `Array.from(document.querySelectorAll('#sessions-list [data-session-id="${sessUnnamed}"] .role-preset-chip')).find((b) => b.textContent.trim() === '后端开发')`,
+          'click 后端开发 preset chip'
+        );
+        await globalSurface.waitFor(
+          `document.querySelector('#sessions-list [data-session-id="${sessUnnamed}"] .session-alias')?.textContent === '后端开发'`,
+          { message: 'Clicking 后端开发 preset chip must rename session immediately' }
+        );
+
+        // 3. Switch to workspace channel -> 4 consecutive file_edit entries fold into 1 .file-edit-fold-card -> expand & verify
+        await globalSurface.clickSelector(`.channel-tab[data-channel=${JSON.stringify(wsChannel)}]`);
+        const foldSummary = await globalSurface.waitFor(
+          `(() => {
+            const folds = document.querySelectorAll('#timeline-list .file-edit-fold-card');
+            if (folds.length !== 1) return null;
+            return {
+              foldCount: folds.length,
+              text: folds[0].textContent || '',
+              unfoldedFileMsgs: document.querySelectorAll('#timeline-list > .msg-card.is-file-edit').length,
+              btnText: folds[0].querySelector('.btn-toggle-fold')?.textContent?.trim() || '',
+            };
+          })()`,
+          { message: 'Expected 4 consecutive file_edit entries folded into 1 .file-edit-fold-card' }
+        );
+        assert.equal(foldSummary.foldCount, 1);
+        assert.ok(foldSummary.text.includes('连续 4 次文件编辑记录'), `Unexpected fold card text: ${foldSummary.text}`);
+        assert.equal(foldSummary.unfoldedFileMsgs, 0);
+        assert.equal(foldSummary.btnText, '[展开明细]');
+
+        await globalSurface.clickSelector('#timeline-list .file-edit-fold-card .btn-toggle-fold');
+        const expandedFold = await globalSurface.waitFor(
+          `(() => {
+            const card = document.querySelector('#timeline-list .file-edit-fold-card.is-expanded');
+            if (!card) return null;
+            return {
+              itemCount: card.querySelectorAll('.file-edit-fold-items .msg-card.is-file-edit').length,
+              btnText: card.querySelector('.btn-toggle-fold')?.textContent?.trim() || '',
+            };
+          })()`,
+          { message: 'Expanding fold card must render 4 individual file_edit cards' }
+        );
+        assert.equal(expandedFold.itemCount, 4);
+        assert.equal(expandedFold.btnText, '[收起]');
+
+        await globalSurface.clickSelector('#timeline-list .file-edit-fold-card .btn-toggle-fold');
+        await globalSurface.waitFor(
+          `!document.querySelector('#timeline-list .file-edit-fold-card.is-expanded')`,
+          { message: 'Collapsing fold card must hide nested file_edit cards' }
+        );
+
+        // 4. Playbook Modal (#btn-open-playbooks) -> screenshot -> coder_reviewer + customGoal -> app_apply_playbook
+        await globalSurface.clickSelector('#btn-open-playbooks');
+        await globalSurface.waitFor(
+          `document.getElementById('playbook-modal')?.hidden === false`,
+          { message: 'Playbook modal must open' }
+        );
+        await globalSurface.clickSelector('#playbook-scenarios .playbook-card[data-playbook-id="coder_reviewer"]');
+        await globalSurface.selectValue('#select-playbook-channel', wsChannel);
+        await globalSurface.clearAndType('#input-playbook-goal', 'OAuth2 鉴权与契约联调');
+        await globalSurface.captureScreenshot(playbookScreenshotPath);
+
+        await globalSurface.clickSelector('#btn-submit-playbook');
+        await globalSurface.waitFor(
+          `document.getElementById('playbook-modal')?.hidden === true && document.getElementById('topic-thread-header')?.hidden === false`,
+          { message: 'Submitting playbook must close modal and open created topic thread' }
+        );
+        const playbookTopicTitle = await globalSurface.evalApp(
+          `document.getElementById('topic-thread-title')?.textContent?.trim() || ''`
+        );
+        assert.ok(playbookTopicTitle.includes('代码实现与独立审查'), `Unexpected playbook topic title: ${playbookTopicTitle}`);
+        assert.ok(playbookTopicTitle.includes('OAuth2 鉴权与契约联调'));
+
+        const dbCheckPlaybook = new DatabaseSync(dbPath, { readOnly: true, timeout: 5000 });
+        try {
+          const tasksCount = dbCheckPlaybook.prepare('SELECT COUNT(*) AS cnt FROM tasks WHERE channel = ?').get(wsChannel)?.cnt;
+          const topicsCount = dbCheckPlaybook.prepare('SELECT COUNT(*) AS cnt FROM topics WHERE channel = ?').get(wsChannel)?.cnt;
+          const humanSess = dbCheckPlaybook.prepare("SELECT * FROM sessions WHERE conversation_id = 'human-ui'").get();
+          assert.equal(tasksCount, 3, 'Playbook must atomically create 3 Kanban tasks');
+          assert.equal(topicsCount, 1, 'Playbook must atomically create 1 topic');
+          assert.equal(humanSess, undefined, 'Playbook must never insert human-ui into sessions');
+        } finally {
+          dbCheckPlaybook.close();
+        }
+
+        // Exit topic thread back to channel messages view
+        await globalSurface.clickSelector('#btn-exit-topic-composer');
+        await globalSurface.waitFor(
+          `document.getElementById('topic-thread-header')?.hidden === true && !document.getElementById('timeline-scroll')?.hidden`,
+          { message: 'Exiting topic composer must return to channel timeline' }
+        );
+
+        // 5. 📌 转为任务 on message card -> creates 4th task
+        await globalSurface.clickElement(
+          `(() => {
+            const card = Array.from(document.querySelectorAll('#timeline-list .msg-card'))
+              .find((c) => c.textContent.includes('接口规范与锁边界已明确'));
+            return card?.querySelector('.btn-msg-to-task');
+          })()`,
+          'click 📌 转为任务'
+        );
+        await globalSurface.waitFor(
+          `document.getElementById('task-modal')?.hidden === false`,
+          { message: 'Clicking 📌 转为任务 must open #task-modal' }
+        );
+        assert.ok(
+          (await globalSurface.evalApp(`document.getElementById('input-task-title')?.value || ''`)).includes('接口规范与锁边界已明确')
+        );
+        await globalSurface.clickSelector('#btn-submit-task');
+
+        const convertedTaskId = await globalSurface.waitFor(
+          `(() => {
+            const modal = document.getElementById('task-modal');
+            const view = document.getElementById('tasks-view');
+            if (!modal || !modal.hidden || !view || view.hidden) return '';
+            const card = Array.from(document.querySelectorAll('#tasks-list .kanban-column[data-task-status="todo"] .task-card'))
+              .find((c) => c.textContent.includes('接口规范与锁边界已明确'));
+            return card?.dataset?.taskId || '';
+          })()`,
+          { message: 'Converted task must appear in 待办 column of #tasks-view' }
+        );
+        assert.ok(convertedTaskId, 'Converted task card must expose data-task-id');
+        assert.equal(await globalSurface.evalApp(`document.querySelectorAll('#tasks-list .task-card').length`), 4);
+
+        // 6. Kanban ▶ 开始 quick-advance + simulated HTML5 drag/drop into 已完成
+        await globalSurface.clickSelector(`#tasks-list .task-card[data-task-id="${convertedTaskId}"] .btn-advance-task`);
+        await globalSurface.waitFor(
+          `Boolean(document.querySelector('#tasks-list .kanban-column[data-task-status="in_progress"] .task-card[data-task-id="${convertedTaskId}"]'))`,
+          { message: 'Clicking ▶ 开始 must move task into 进行中 column' }
+        );
+
+        const dndTriggered = await globalSurface.evalApp(`(() => {
+          const card = document.querySelector('#tasks-list .task-card[data-task-id="${convertedTaskId}"]');
+          const doneCol = document.querySelector('#tasks-list .kanban-column[data-task-status="done"]');
+          if (!card || !doneCol) return false;
+          const dt = new DataTransfer();
+          card.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: dt }));
+          doneCol.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt }));
+          doneCol.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+          card.dispatchEvent(new DragEvent('dragend', { bubbles: true, cancelable: true, dataTransfer: dt }));
+          return true;
+        })()`);
+        assert.equal(dndTriggered, true);
+
+        await globalSurface.waitFor(
+          `Boolean(document.querySelector('#tasks-list .kanban-column[data-task-status="done"] .task-card[data-task-id="${convertedTaskId}"]'))`,
+          { message: 'Simulated HTML5 drag/drop must move task into 已完成 column' }
+        );
+
+        // 7. Human File Protection Lock (#lock-modal -> app_acquire_lock) + real hook.mjs PreToolUse deny
+        await globalSurface.clickSelector('#tab-view-locks');
+        await globalSurface.waitFor(
+          `document.getElementById('locks-view')?.hidden === false`,
+          { message: '#locks-view must open' }
+        );
+        await globalSurface.clickSelector('#btn-new-lock');
+        await globalSurface.waitFor(
+          `document.getElementById('lock-modal')?.hidden === false`,
+          { message: '#lock-modal must open' }
+        );
+        assert.ok(
+          (await globalSurface.evalApp(`document.querySelectorAll('#lock-quick-files .mini-pill').length`)) >= 4,
+          'Expected quick-pick recent file pills inside #lock-modal'
+        );
+        await globalSurface.clearAndType('#input-lock-paths', 'src/auth/**');
+        await globalSurface.selectValue('#select-lock-mode', 'exclusive');
+        await globalSurface.selectValue('#select-lock-channel', wsChannel);
+        await globalSurface.clearAndType('#input-lock-reason', '人工冻结核心鉴权文件');
+        await globalSurface.clickSelector('#btn-submit-lock');
+
+        await globalSurface.waitFor(
+          `document.getElementById('lock-modal')?.hidden === true && Boolean(document.querySelector('#locks-list .lock-card.is-human-lock'))`,
+          { message: 'Submitting human file lock must render .lock-card.is-human-lock in #locks-list' }
+        );
+        const lockCardText = await globalSurface.evalApp(`document.querySelector('#locks-list .lock-card.is-human-lock')?.textContent || ''`);
+        assert.ok(lockCardText.includes('🛡 人工保护'));
+        assert.ok(lockCardText.includes('src/auth/**'));
+        assert.ok(lockCardText.includes('独占拦截'));
+
+        const dbCheckHumanLock = new DatabaseSync(dbPath, { readOnly: true, timeout: 5000 });
+        try {
+          assert.equal(
+            dbCheckHumanLock.prepare("SELECT * FROM sessions WHERE conversation_id = 'human-ui'").get(),
+            undefined,
+            'app_acquire_lock must never insert human-ui into sessions'
+          );
+        } finally {
+          dbCheckHumanLock.close();
+        }
+
+        const deniedAiEdit = await runHook(
+          'PreToolUse',
+          {
+            conversationId: sessUnnamed,
+            workspacePaths: [wsDir],
+            cwd: wsDir,
+            toolCall: {
+              name: 'edit_file',
+              args: { Path: path.join(wsDir, 'src', 'auth', 'token.ts') },
+            },
+          },
+          dataDir
+        );
+        assert.equal(
+          deniedAiEdit.decision,
+          'deny',
+          `Real PreToolUse hook must deny AI edit on human-protected file, got: ${JSON.stringify(deniedAiEdit)}`
+        );
+        assert.ok(String(deniedAiEdit.reason || '').includes('人工保护'));
+        assert.ok(String(deniedAiEdit.reason || '').includes('src/auth/**'));
+
+        // 8. Composer Quick Chips (🔍 请求交叉审查) + Global Showcase Screenshot (docs/assets/global-v1.png)
+        await globalSurface.clickSelector('#tab-view-messages');
+        await globalSurface.waitFor(
+          `!document.getElementById('timeline-scroll')?.hidden && Boolean(document.querySelector('#timeline-list .file-edit-fold-card'))`,
+          { message: 'Messages view must show folded file_edit card' }
+        );
+        // Let earlier stacked toasts expire naturally so showcase screenshot stays crisp
+        await globalSurface.waitFor(
+          `document.querySelectorAll('#toast-container .toast').length === 0`,
+          { timeoutMs: 5000, message: 'Previous toasts should expire before showcase action' }
+        );
+        await globalSurface.selectValue('#composer-target', 'reviewer');
+        await globalSurface.clickSelector('#composer-quick-chips .quick-chip-btn[data-quick-chip="review"]');
+        const chipPrefill = await globalSurface.evalApp(`({
+          val: document.getElementById('composer-input')?.value || '',
+          requireAck: document.getElementById('composer-require-ack')?.getAttribute('aria-pressed'),
+        })`);
+        assert.ok(chipPrefill.val.includes('独立交叉审查'));
+        assert.equal(chipPrefill.requireAck, 'true');
+
+        await globalSurface.clickSelector('#composer-send');
+        await globalSurface.waitFor(
+          `Array.from(document.querySelectorAll('#timeline-list .msg-card')).some((c) => c.textContent.includes('独立交叉审查') && c.textContent.includes('待确认')) &&
+            Array.from(document.querySelectorAll('#timeline-list .badge-conflict')).some((b) => b.textContent.trim() === '文件冲突')`,
+          { timeoutMs: 7000, message: 'Sent review chip message and PreToolUse conflict alert must render in timeline' }
+        );
+        // Reset requireAck toggle cleanly and scroll session list to top for showcase screenshot
+        await globalSurface.clickSelector('#composer-require-ack');
+        await globalSurface.evalApp(`(() => {
+          const sl = document.getElementById('sessions-list');
+          if (sl) sl.scrollTop = 0;
+        })()`);
+        await globalSurface.assertToastsAboveComposer('v2 global quick chip toast');
+        assert.equal(
+          await globalSurface.evalApp('document.documentElement.scrollWidth <= window.innerWidth + 2'),
+          true,
+          'v2 Global View must have zero horizontal overflow at 1280x800'
+        );
+
+        globalSurface.assertZeroErrors('v2 global before screenshot');
+        await globalSurface.captureScreenshot(globalScreenshotPath);
+        syncScreenshotCopyToBrain(globalScreenshotPath, 'global-v1.png', V2_ARTIFACT_DIR);
+      } finally {
+        await globalSurface.close();
+      }
+
+      // =========================================================================
+      // PART 2: Aux Pane (390x760) - 侧栏协同, 🌙 值守 -> #wakeup-modal, ⚡/🚀, Kanban, Locks, Quick Chips
+      // =========================================================================
+      const auxSurface = await browser.openHostSurface({
+        url: `${hostServer.baseUrl}/host?mode=aux`,
+        width: 390,
+        height: 760,
+      });
+
+      try {
+        auxSurface.assertZeroErrors('v2 aux initial load');
+
+        await auxSurface.waitFor(
+          `document.querySelectorAll('#sessions-list .session-card').length === 3`,
+          { message: 'Aux Pane must display all 3 session chips' }
+        );
+
+        const auxInit = await auxSurface.evalApp(`({
+          surfaceBadge: document.getElementById('surface-mode-badge')?.textContent?.trim(),
+          globalTabLabel: document.querySelector('.channel-tab[data-channel="global"] .tab-name')?.textContent?.trim(),
+          wsTabLabel: document.querySelector('.channel-tab[data-channel=${JSON.stringify(wsChannel)}] .tab-name')?.textContent?.trim(),
+          overflowOk: document.documentElement.scrollWidth <= window.innerWidth + 2,
+        })`);
+        assert.equal(auxInit.surfaceBadge, '侧栏协同');
+        assert.equal(auxInit.globalTabLabel, '🌐 全局大厅');
+        assert.equal(auxInit.wsTabLabel, '📁 V2WorkbenchApp');
+        assert.equal(auxInit.overflowOk, true, 'v2 Aux Pane initial load must have zero horizontal overflow at 390x760');
+
+        // Click idle session chip -> opens #session-detail-drawer with 🌙 值守 -> opens #wakeup-modal
+        await auxSurface.clickElement(
+          `document.querySelector('#sessions-list [data-session-id="${sessIdle}"]')`,
+          'aux click idle chip'
+        );
+        await auxSurface.waitFor(
+          `document.getElementById('session-detail-drawer')?.hidden === false && Boolean(document.querySelector('#session-detail-drawer .btn-wakeup-session'))`,
+          { message: 'Aux detail drawer must show 🌙 值守 on idle session' }
+        );
+        await auxSurface.clickSelector('#session-detail-drawer .btn-wakeup-session');
+        await auxSurface.waitFor(
+          `document.getElementById('wakeup-modal')?.hidden === false && document.getElementById('wakeup-aux-actions')?.hidden === false`,
+          { message: '#wakeup-modal must open with Aux Pane send/spawn buttons' }
+        );
+
+        // Test Aux ⚡ 一键发送 & 🚀 拉起新后台协同会话 (target: 'new')
+        await auxSurface.clickSelector('#btn-wakeup-send-current');
+        await auxSurface.clickSelector('#btn-wakeup-spawn-new');
+        await sleep(80);
+        const wakeupLog = await auxSurface.getHostLog();
+        assert.equal(wakeupLog.messageCalls.length, 2, 'Expected 2 ui/message calls from #wakeup-modal Aux actions');
+        assert.equal(wakeupLog.messageCalls[0].role, 'user');
+        assert.ok(wakeupLog.messageCalls[0].content?.[0]?.text?.includes('cli.mjs watch'));
+        assert.equal(wakeupLog.messageCalls[1].role, 'user');
+        assert.equal(wakeupLog.messageCalls[1]._meta?.['com.google.antigravity/message']?.target, 'new');
+
+        await auxSurface.clickSelector('#btn-done-wakeup-modal');
+        assert.equal(await auxSurface.evalApp('document.getElementById("wakeup-modal").hidden'), true);
+        await auxSurface.clickSelector('#btn-clear-session-filter');
+
+        // Switch to wsChannel -> check Kanban & Locks at 390x760 -> zero horizontal overflow
+        await auxSurface.clickSelector(`.channel-tab[data-channel=${JSON.stringify(wsChannel)}]`);
+        await auxSurface.clickSelector('#tab-view-tasks');
+        await auxSurface.waitFor(
+          `!document.getElementById('tasks-view')?.hidden && document.querySelectorAll('#tasks-list .task-card').length === 4`,
+          { message: 'Aux Pane #tasks-view must display 4 tasks' }
+        );
+        assert.equal(
+          await auxSurface.evalApp('document.documentElement.scrollWidth <= window.innerWidth + 2'),
+          true,
+          'v2 Aux Pane Kanban must have zero horizontal overflow at 390x760'
+        );
+
+        await auxSurface.clickSelector('#tab-view-locks');
+        await auxSurface.waitFor(
+          `!document.getElementById('locks-view')?.hidden && Boolean(document.querySelector('#locks-list .lock-card.is-human-lock'))`,
+          { message: 'Aux Pane #locks-view must display human protection lock' }
+        );
+        assert.equal(
+          await auxSurface.evalApp('document.documentElement.scrollWidth <= window.innerWidth + 2'),
+          true,
+          'v2 Aux Pane Locks view must have zero horizontal overflow at 390x760'
+        );
+
+        // Return to Messages view -> check folded timeline + quick chips + toast above .composer + capture aux-v1.png
+        await auxSurface.clickSelector('#tab-view-messages');
+        await auxSurface.waitFor(
+          `!document.getElementById('timeline-scroll')?.hidden && Boolean(document.querySelector('#timeline-list .file-edit-fold-card'))`,
+          { message: 'Aux Pane timeline must show folded file_edit card' }
+        );
+
+        await auxSurface.clickSelector('#composer-quick-chips .quick-chip-btn[data-quick-chip="verify"]');
+        assert.ok((await auxSurface.evalApp('document.getElementById("composer-input")?.value || ""')).includes('测试验收'));
+        assert.equal(await auxSurface.evalApp('document.getElementById("composer-require-ack")?.getAttribute("aria-pressed")'), 'true');
+        await auxSurface.clickSelector('#composer-require-ack');
+
+        // Let earlier wakeup toasts expire naturally so Aux screenshot shows timeline + 1 crisp toast
+        await auxSurface.waitFor(
+          `document.querySelectorAll('#toast-container .toast').length === 0`,
+          { timeoutMs: 5000, message: 'Previous wakeup toasts should expire before Aux showcase toast' }
+        );
+        await auxSurface.evalApp(`(() => {
+          const sl = document.getElementById('sessions-list');
+          if (sl) sl.scrollLeft = 0;
+          const ct = document.getElementById('channel-tabs');
+          if (ct) ct.scrollLeft = 0;
+          const qc = document.getElementById('composer-quick-chips');
+          if (qc) qc.scrollLeft = 0;
+          const ts = document.getElementById('timeline-scroll');
+          if (ts) ts.scrollTop = ts.scrollHeight;
+        })()`);
+
+        await auxSurface.clickElement(
+          `Array.from(
+            Array.from(document.querySelectorAll('#timeline-list .msg-card'))
+              .find((c) => c.textContent.includes('独立交叉审查'))
+              ?.querySelectorAll('.msg-actions button') || []
+          ).find((b) => b.textContent.trim() === '挂为上下文')`,
+          'aux click 挂为上下文 for toast'
+        );
+        await auxSurface.waitFor(
+          `document.querySelectorAll('#toast-container .toast').length > 0`,
+          { message: 'Expected active toast in v2 Aux Pane' }
+        );
+        await auxSurface.assertToastsAboveComposer('v2 aux context toast');
+        assert.equal(
+          await auxSurface.evalApp('document.documentElement.scrollWidth <= window.innerWidth + 2'),
+          true,
+          'v2 Aux Pane final layout must have zero horizontal overflow at 390x760'
+        );
+
+        await auxSurface.captureScreenshot(auxScreenshotPath);
+        syncScreenshotCopyToBrain(auxScreenshotPath, 'aux-v1.png', V2_ARTIFACT_DIR);
+        auxSurface.assertZeroErrors('v2 aux end');
+      } finally {
+        await auxSurface.close();
+      }
+    } finally {
+      if (browser) {
+        await browser.close();
+        browser = null;
+      }
+      if (hostServer) await hostServer.close();
+      await mcpClient.close();
+      if (browserUserDataDir) {
+        await assertNoStrayBrowserProcesses(browserPid, browserUserDataDir);
+      }
+    }
+
+    assert.equal(fs.existsSync(path.join(docsAssetsDir, 'global-v1.png')), true, 'docs/assets/global-v1.png must exist');
+    assert.equal(fs.existsSync(path.join(docsAssetsDir, 'aux-v1.png')), true, 'docs/assets/aux-v1.png must exist');
+    assert.equal(fs.existsSync(onboardingScreenshotPath), true, 'v2-onboarding.png must exist');
+    assert.equal(fs.existsSync(playbookScreenshotPath), true, 'v2-playbook-modal.png must exist');
   });
 });
 

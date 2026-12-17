@@ -1,7 +1,7 @@
 {
   "name": "session-sync",
   "displayName": "Session Sync",
-  "version": "1.0.1",
+  "version": "2.0.0",
   "description": "Local multi-session explicit message synchronization for concurrent Antigravity conversations via SQLite WAL, lifecycle hooks, and MCP bus tools.",
   "suggestedPrompts": [
     "Join a shared sync channel with a role alias and check active peer sessions",

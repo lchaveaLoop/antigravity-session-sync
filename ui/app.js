@@ -15,6 +15,35 @@ const TASK_COLUMNS = [
   { status: 'blocked', label: '已阻塞' },
   { status: 'done', label: '已完成' },
 ];
+const ROLE_PRESETS = ['后端开发', '前端界面', '架构审查', '测试验收', '问题排查', '主控协调'];
+const QUICK_CHIP_TEMPLATES = {
+  progress: {
+    text: '请同步当前进度、已完成项以及是否存在阻塞？',
+    requireAck: true,
+  },
+  review: {
+    text: '请帮忙对本次改动做一次独立交叉审查，重点检查边界条件与回归风险。',
+    requireAck: true,
+  },
+  contract: {
+    text: '请对齐接口字段、参数类型与错误码契约，确认一致后再并行开发。',
+    requireAck: true,
+  },
+  lock: {
+    text: '修改共享目录前请先调用 sync_lock 独占锁定对应路径，避免多人编辑冲突。',
+    requireAck: false,
+  },
+  verify: {
+    text: '改造已完成，请协助执行完整构建与测试验收并反馈结果。',
+    requireAck: true,
+  },
+};
+const PLAYBOOK_LABELS = {
+  coder_reviewer: '实现 + 独立审查',
+  api_contract: '接口契约对齐与联调',
+  bug_triage: '问题定界与修复会诊',
+  safe_refactor: '防冲突重构分工',
+};
 const STANDBY_WATCH_PROMPT =
   '请读取未读同步消息并开启 session-sync 后台值守模式（cli.mjs watch），收到新调度后自动处理并回复';
 
@@ -50,6 +79,18 @@ const state = {
   unreadByTopic: new Map(),
   locks: [],
   tasks: [],
+  uiPrefs: {
+    onboardingDismissed: false,
+    collapseFileEdits: true,
+    hideBlankIdleSessions: false,
+  },
+  onboardingForcedOpen: false,
+  cheatsheetExpanded: false,
+  expandedFoldKeys: new Set(),
+  selectedPlaybookId: 'coder_reviewer',
+  wakeupTargetSessionId: null,
+  draggingTaskId: null,
+  pendingLockWorkspace: '',
   taskStatusFilter: 'all',
   selectedChannel: '__all__',
   requestedChannel: null,
@@ -95,6 +136,8 @@ const els = {
   summaryBadge: document.getElementById('summary-badge'),
   btnAutoRefresh: document.getElementById('btn-auto-refresh'),
   btnRefresh: document.getElementById('btn-refresh'),
+  btnOpenPlaybooks: document.getElementById('btn-open-playbooks'),
+  btnOpenGuide: document.getElementById('btn-open-guide'),
   channelTabs: document.getElementById('channel-tabs'),
   btnNewChannel: document.getElementById('btn-new-channel'),
   searchInput: document.getElementById('search-input'),
@@ -102,6 +145,7 @@ const els = {
   statusBanner: document.getElementById('status-banner'),
   sessionsPanel: document.querySelector('.sessions-panel'),
   sessionsCount: document.getElementById('sessions-count'),
+  btnHideBlankIdle: document.getElementById('btn-hide-blank-idle'),
   btnOnlineOnly: document.getElementById('btn-online-only'),
   btnToggleSessions: document.getElementById('btn-toggle-sessions'),
   sessionsList: document.getElementById('sessions-list'),
@@ -111,7 +155,17 @@ const els = {
   sessionFilterText: document.getElementById('session-filter-text'),
   btnClearSessionFilter: document.getElementById('btn-clear-session-filter'),
   kindFilterGroup: document.getElementById('kind-filter-group'),
+  btnFoldEdits: document.getElementById('btn-fold-edits'),
   timelineMeta: document.getElementById('timeline-meta'),
+  onboardingCard: document.getElementById('onboarding-card'),
+  btnDismissOnboarding: document.getElementById('btn-dismiss-onboarding'),
+  onboardingLiveDiag: document.getElementById('onboarding-live-diag'),
+  btnOnboardingRename: document.getElementById('btn-onboarding-rename'),
+  btnOnboardingWakeup: document.getElementById('btn-onboarding-wakeup'),
+  btnOnboardingWatchCurrent: document.getElementById('btn-onboarding-watch-current'),
+  btnOnboardingPlaybook: document.getElementById('btn-onboarding-playbook'),
+  btnToggleCheatsheet: document.getElementById('btn-toggle-cheatsheet'),
+  onboardingCheatsheetBody: document.getElementById('onboarding-cheatsheet-body'),
   channelContextBar: document.getElementById('channel-context-bar'),
   tabViewMessages: document.getElementById('tab-view-messages'),
   tabViewTopics: document.getElementById('tab-view-topics'),
@@ -147,8 +201,10 @@ const els = {
   topicsList: document.getElementById('topics-list'),
   tasksView: document.getElementById('tasks-view'),
   taskStatusFilterGroup: document.getElementById('task-status-filter-group'),
+  tasksEmptyBanner: document.getElementById('tasks-empty-banner'),
   tasksList: document.getElementById('tasks-list'),
   locksView: document.getElementById('locks-view'),
+  btnNewLock: document.getElementById('btn-new-lock'),
   locksList: document.getElementById('locks-list'),
   timelineScroll: document.getElementById('timeline-scroll'),
   timelineList: document.getElementById('timeline-list'),
@@ -162,6 +218,7 @@ const els = {
   composerDeliveryHint: document.getElementById('composer-delivery-hint'),
   composerDeliveryHintText: document.getElementById('composer-delivery-hint-text'),
   btnCopyWatchCmd: document.getElementById('btn-copy-watch-cmd'),
+  composerQuickChips: document.getElementById('composer-quick-chips'),
   composerCopy: document.getElementById('composer-copy'),
   composerClear: document.getElementById('composer-clear'),
   clearConfirmBox: document.getElementById('clear-confirm-box'),
@@ -210,6 +267,36 @@ const els = {
   btnSubmitMembers: document.getElementById('btn-submit-members'),
   btnCancelMembers: document.getElementById('btn-cancel-members'),
   btnCloseMembersModal: document.getElementById('btn-close-members-modal'),
+  wakeupModal: document.getElementById('wakeup-modal'),
+  btnCloseWakeupModal: document.getElementById('btn-close-wakeup-modal'),
+  wakeupModalTargetHint: document.getElementById('wakeup-modal-target-hint'),
+  wakeupCommandText: document.getElementById('wakeup-command-text'),
+  wakeupAuxActions: document.getElementById('wakeup-aux-actions'),
+  btnWakeupSendCurrent: document.getElementById('btn-wakeup-send-current'),
+  btnWakeupSpawnNew: document.getElementById('btn-wakeup-spawn-new'),
+  btnCopyWakeupCmd: document.getElementById('btn-copy-wakeup-cmd'),
+  btnDoneWakeupModal: document.getElementById('btn-done-wakeup-modal'),
+  playbookModal: document.getElementById('playbook-modal'),
+  btnClosePlaybookModal: document.getElementById('btn-close-playbook-modal'),
+  playbookScenarios: document.getElementById('playbook-scenarios'),
+  selectPlaybookChannel: document.getElementById('select-playbook-channel'),
+  inputPlaybookGoal: document.getElementById('input-playbook-goal'),
+  playbookModalMembers: document.getElementById('playbook-modal-members'),
+  chkPlaybookSpawnNewWrap: document.getElementById('chk-playbook-spawn-new-wrap'),
+  chkPlaybookSpawnNew: document.getElementById('chk-playbook-spawn-new'),
+  btnCancelPlaybook: document.getElementById('btn-cancel-playbook'),
+  btnSubmitPlaybook: document.getElementById('btn-submit-playbook'),
+  lockModal: document.getElementById('lock-modal'),
+  btnCloseLockModal: document.getElementById('btn-close-lock-modal'),
+  inputLockPaths: document.getElementById('input-lock-paths'),
+  lockQuickFilesWrap: document.getElementById('lock-quick-files-wrap'),
+  lockQuickFiles: document.getElementById('lock-quick-files'),
+  selectLockMode: document.getElementById('select-lock-mode'),
+  selectLockTtl: document.getElementById('select-lock-ttl'),
+  selectLockChannel: document.getElementById('select-lock-channel'),
+  inputLockReason: document.getElementById('input-lock-reason'),
+  btnCancelLock: document.getElementById('btn-cancel-lock'),
+  btnSubmitLock: document.getElementById('btn-submit-lock'),
 };
 
 function showToast(text, tone = 'info') {
@@ -379,13 +466,29 @@ function getChannelObj(channelName) {
 }
 
 function getChannelLabel(chOrName) {
-  if (!chOrName) return '#global';
-  if (typeof chOrName === 'object') {
-    return chOrName.displayName || `#${chOrName.name}`;
+  if (!chOrName) return '🌐 全局大厅';
+  const rawName = typeof chOrName === 'object' ? (chOrName.name || '') : String(chOrName);
+  const explicitDisplay = typeof chOrName === 'object'
+    ? (chOrName.displayName || '')
+    : (getChannelObj(rawName)?.displayName || '');
+  if (explicitDisplay) return explicitDisplay;
+  if (rawName === 'global') return '🌐 全局大厅';
+  if (rawName.startsWith('ws:')) {
+    const matched = state.sessions.find(
+      (s) =>
+        s &&
+        typeof s.workspace === 'string' &&
+        s.workspace.trim() &&
+        (s.defaultChannel === rawName || (Array.isArray(s.channels) && s.channels.includes(rawName)))
+    );
+    if (matched) {
+      const base = pathBasename(matched.workspace);
+      if (base) return `📁 ${base}`;
+    }
+    const slug = rawName.slice(3).replace(/-[0-9a-f]{6}$/, '');
+    return `📁 ${slug || rawName.slice(3)}`;
   }
-  const found = getChannelObj(chOrName);
-  if (found && found.displayName) return found.displayName;
-  return `#${chOrName}`;
+  return `#${rawName}`;
 }
 
 function getChannelMemberIds(channelName) {
@@ -487,6 +590,13 @@ function applySnapshot(snapshot, { resetUnread = false, forceScroll = false } = 
   }
   if (Array.isArray(snapshot.tasks)) {
     state.tasks = snapshot.tasks;
+  }
+  if (snapshot.uiPrefs && typeof snapshot.uiPrefs === 'object') {
+    state.uiPrefs = {
+      onboardingDismissed: Boolean(snapshot.uiPrefs.onboardingDismissed),
+      collapseFileEdits: snapshot.uiPrefs.collapseFileEdits !== false,
+      hideBlankIdleSessions: Boolean(snapshot.uiPrefs.hideBlankIdleSessions),
+    };
   }
 
   const incomingMessages = Array.isArray(snapshot.messages) ? snapshot.messages : [];
@@ -721,10 +831,22 @@ function getFilteredTopics() {
   });
 }
 
+function isBlankIdleSession(s) {
+  if (!s) return false;
+  if (s.status === 'online' || s.runState === 'running' || s.runState === 'watching') return false;
+  const hasSummary = Boolean((s.taskSummary || '').trim());
+  const hasFiles = Array.isArray(s.lastEditedFiles) && s.lastEditedFiles.length > 0;
+  const hasCustomAlias = Boolean(s.alias && !s.alias.startsWith('sess-'));
+  return !hasSummary && !hasFiles && !hasCustomAlias;
+}
+
 function getFilteredSessions() {
   const q = state.searchQuery.trim().toLowerCase();
   return state.sessions.filter((s) => {
     if (state.onlineOnly && s.status !== 'online') {
+      return false;
+    }
+    if (state.uiPrefs?.hideBlankIdleSessions && isBlankIdleSession(s)) {
       return false;
     }
     if (state.selectedChannel !== '__all__' && !(s.channels || []).includes(state.selectedChannel)) {
@@ -736,6 +858,7 @@ function getFilteredSessions() {
       s.shortId || '',
       s.conversationId || '',
       s.workspace || '',
+      s.taskSummary || '',
       s.gitBranch || '',
       s.gitWorktree || '',
       ...(s.channels || []),
@@ -806,7 +929,7 @@ function renderChannelTabs() {
     btn.dataset.channel = ch.name;
     btn.setAttribute('role', 'tab');
     btn.setAttribute('aria-selected', String(active));
-    btn.title = `${label}${ch.description ? ` - ${ch.description}` : ''}（${ch.messageCount} 条消息，${ch.activeSessionCount} 个活跃会话）`;
+    btn.title = `${label} (${ch.name})${ch.description ? ` - ${ch.description}` : ''}（${ch.messageCount} 条消息，${ch.activeSessionCount} 个活跃会话）`;
 
     const nameEl = document.createElement('span');
     nameEl.className = 'tab-name';
@@ -864,6 +987,15 @@ function buildSessionCardElement(s, { isDetailDrawer = false, chipOnly = false }
   head.append(identity, badge);
   card.appendChild(head);
 
+  if (!chipOnly) {
+    const taskEl = document.createElement('div');
+    const summaryText = typeof s.taskSummary === 'string' ? s.taskSummary.trim() : '';
+    taskEl.className = `session-task-summary${summaryText ? '' : ' is-empty'}`;
+    taskEl.textContent = summaryText ? `📌 ${summaryText}` : '📌 暂无任务摘要（子会话或新会话）';
+    if (summaryText) taskEl.title = summaryText;
+    card.appendChild(taskEl);
+  }
+
   if (s.gitBranch || s.gitWorktree) {
     const gitRow = document.createElement('div');
     gitRow.className = 'session-git-row';
@@ -898,12 +1030,15 @@ function buildSessionCardElement(s, { isDetailDrawer = false, chipOnly = false }
       e.stopPropagation();
     });
 
+    const formRow = document.createElement('div');
+    formRow.className = 'rename-form-row';
+
     const input = document.createElement('input');
     input.type = 'text';
     input.maxLength = 48;
     input.className = 'rename-input';
     input.value = state.editingAliasDraft;
-    input.placeholder = '输入新别名…';
+    input.placeholder = '输入角色或别名…';
     input.dataset.renameInput = s.conversationId;
     input.disabled = state.renamingInFlight;
     input.addEventListener('input', (e) => {
@@ -939,7 +1074,27 @@ function buildSessionCardElement(s, { isDetailDrawer = false, chipOnly = false }
       cancelRename();
     });
 
-    form.append(input, saveBtn, cancelBtn);
+    formRow.append(input, saveBtn, cancelBtn);
+
+    const presetsRow = document.createElement('div');
+    presetsRow.className = 'role-presets-row';
+    for (const role of ROLE_PRESETS) {
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = 'role-preset-chip';
+      chip.textContent = role;
+      chip.disabled = state.renamingInFlight;
+      chip.title = `一键设为「${role}」`;
+      chip.addEventListener('click', (e) => {
+        e.stopPropagation();
+        state.editingAliasDraft = role;
+        input.value = role;
+        submitRename(s.conversationId);
+      });
+      presetsRow.appendChild(chip);
+    }
+
+    form.append(formRow, presetsRow);
     body.appendChild(form);
   } else {
     const metaRow = document.createElement('div');
@@ -968,15 +1123,37 @@ function buildSessionCardElement(s, { isDetailDrawer = false, chipOnly = false }
         stopWatchSession(s);
       });
       actions.appendChild(stopBtn);
+    } else if (s.runState === 'idle') {
+      const wakeBtn = document.createElement('button');
+      wakeBtn.type = 'button';
+      wakeBtn.className = 'btn btn-xs btn-ghost btn-wakeup-session';
+      wakeBtn.textContent = '🌙 值守';
+      wakeBtn.title = '查看如何让该空闲会话进入 0-Token 值守待命模式';
+      wakeBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        openWakeupModal(s);
+      });
+      actions.appendChild(wakeBtn);
     }
 
     const renameBtn = document.createElement('button');
     renameBtn.type = 'button';
     renameBtn.className = 'btn btn-xs btn-ghost';
-    renameBtn.textContent = '改名';
+    renameBtn.textContent = (s.alias || '').startsWith('sess-') ? '设角色' : '改名';
+    renameBtn.title = '修改会话别名或套用角色预设';
     renameBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       startRename(s);
+    });
+
+    const askBtn = document.createElement('button');
+    askBtn.type = 'button';
+    askBtn.className = 'btn btn-xs btn-ghost btn-ask-progress';
+    askBtn.textContent = '问进度';
+    askBtn.title = `向 ${s.alias} 预填进度询问并要求回执`;
+    askBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      prefillProgressInquiry(s);
     });
 
     const mentionBtn = document.createElement('button');
@@ -989,7 +1166,7 @@ function buildSessionCardElement(s, { isDetailDrawer = false, chipOnly = false }
       focusReplyTo(s.alias, s.defaultChannel);
     });
 
-    actions.append(renameBtn, mentionBtn);
+    actions.append(renameBtn, askBtn, mentionBtn);
     metaRow.append(wsEl, actions);
     body.appendChild(metaRow);
   }
@@ -1002,8 +1179,9 @@ function buildSessionCardElement(s, { isDetailDrawer = false, chipOnly = false }
       const pill = document.createElement('button');
       pill.type = 'button';
       pill.className = 'mini-pill';
+      pill.dataset.channel = ch;
       pill.textContent = chLabel;
-      pill.title = `切换到频道 ${chLabel}`;
+      pill.title = `切换到频道 ${chLabel} (${ch})`;
       pill.addEventListener('click', (e) => {
         e.stopPropagation();
         selectChannel(ch);
@@ -1049,6 +1227,9 @@ function buildSessionCardElement(s, { isDetailDrawer = false, chipOnly = false }
     const filesList = document.createElement('div');
     filesList.className = 'session-files';
     for (const filePath of s.lastEditedFiles) {
+      const itemWrap = document.createElement('span');
+      itemWrap.className = 'file-pill-item';
+
       const fileBtn = document.createElement('button');
       fileBtn.type = 'button';
       fileBtn.className = 'file-pill';
@@ -1060,7 +1241,23 @@ function buildSessionCardElement(s, { isDetailDrawer = false, chipOnly = false }
         e.stopPropagation();
         openFileInAuxPane(filePath, s.workspace);
       });
-      filesList.appendChild(fileBtn);
+
+      const lockBtn = document.createElement('button');
+      lockBtn.type = 'button';
+      lockBtn.className = 'btn btn-xs btn-ghost btn-lock-file';
+      lockBtn.textContent = '🔒';
+      lockBtn.title = `为 ${filePath} 添加人工文件保护锁`;
+      lockBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        openLockModal({
+          path: filePath,
+          channel: s.defaultChannel || (Array.isArray(s.channels) ? s.channels[0] : '') || '',
+          workspace: s.workspace || '',
+        });
+      });
+
+      itemWrap.append(fileBtn, lockBtn);
+      filesList.appendChild(itemWrap);
     }
 
     filesWrap.append(filesLabel, filesList);
@@ -1079,6 +1276,9 @@ function renderSessions() {
 
   const sessions = getFilteredSessions();
   els.sessionsCount.textContent = String(sessions.length);
+  const hideBlank = Boolean(state.uiPrefs?.hideBlankIdleSessions);
+  els.btnHideBlankIdle.classList.toggle('is-active', hideBlank);
+  els.btnHideBlankIdle.setAttribute('aria-pressed', String(hideBlank));
   els.btnOnlineOnly.classList.toggle('is-active', state.onlineOnly);
   els.btnOnlineOnly.setAttribute('aria-pressed', String(state.onlineOnly));
   els.sessionsPanel.classList.toggle('is-expanded', state.sessionsExpanded);
@@ -1097,13 +1297,40 @@ function renderSessions() {
 
   const isCompactMobile = window.innerWidth < 640 && !state.sessionsExpanded;
   const frag = document.createDocumentFragment();
-  for (const s of sessions) {
+  const appendSessionCard = (s) => {
     const card = buildSessionCardElement(s, { chipOnly: isCompactMobile });
     card.addEventListener('click', (e) => {
       if (e.target.closest('button, input, a, select, textarea, .rename-form')) return;
       toggleSessionSelection(s);
     });
     frag.appendChild(card);
+  };
+
+  if (isCompactMobile) {
+    for (const s of sessions) {
+      appendSessionCard(s);
+    }
+  } else {
+    const activeGroup = sessions.filter(
+      (s) => s.status === 'online' || s.runState === 'running' || s.runState === 'watching'
+    );
+    const dormantGroup = sessions.filter(
+      (s) => s.status !== 'online' && s.runState !== 'running' && s.runState !== 'watching'
+    );
+    if (activeGroup.length > 0) {
+      const hdr = document.createElement('div');
+      hdr.className = 'sessions-group-header';
+      hdr.textContent = `🟢 在线与值守 (${activeGroup.length})`;
+      frag.appendChild(hdr);
+      for (const s of activeGroup) appendSessionCard(s);
+    }
+    if (dormantGroup.length > 0) {
+      const hdr = document.createElement('div');
+      hdr.className = 'sessions-group-header';
+      hdr.textContent = `⚪ 已休眠会话 (${dormantGroup.length})`;
+      frag.appendChild(hdr);
+      for (const s of dormantGroup) appendSessionCard(s);
+    }
   }
   els.sessionsList.replaceChildren(frag);
 
@@ -1326,6 +1553,22 @@ function buildTaskCardElement(t) {
   if (t.status === 'done') classes.push('is-done');
   card.className = classes.join(' ');
   card.dataset.taskId = t.taskId;
+  card.draggable = true;
+  card.addEventListener('dragstart', (e) => {
+    state.draggingTaskId = t.taskId;
+    card.classList.add('is-dragging');
+    if (e.dataTransfer) {
+      e.dataTransfer.setData('text/plain', t.taskId);
+      e.dataTransfer.effectAllowed = 'move';
+    }
+  });
+  card.addEventListener('dragend', () => {
+    state.draggingTaskId = null;
+    card.classList.remove('is-dragging');
+    for (const col of els.tasksList.querySelectorAll('.kanban-column.is-drag-over')) {
+      col.classList.remove('is-drag-over');
+    }
+  });
 
   const titleEl = document.createElement('div');
   titleEl.className = 'task-card-title';
@@ -1345,8 +1588,9 @@ function buildTaskCardElement(t) {
   const chBadge = document.createElement('button');
   chBadge.type = 'button';
   chBadge.className = 'badge badge-channel';
+  chBadge.dataset.channel = t.channel;
   chBadge.textContent = getChannelLabel(t.channel);
-  chBadge.title = `切换到频道 ${getChannelLabel(t.channel)}`;
+  chBadge.title = `切换到频道 ${getChannelLabel(t.channel)} (${t.channel})`;
   chBadge.addEventListener('click', () => {
     selectChannel(t.channel);
   });
@@ -1400,6 +1644,36 @@ function buildTaskCardElement(t) {
     updateTaskStatusFromUi(t.taskId, e.target.value);
   });
 
+  const footerActions = document.createElement('div');
+  footerActions.className = 'task-card-actions';
+
+  if (t.status !== 'done') {
+    const nextStatus = t.status === 'in_progress' ? 'done' : 'in_progress';
+    const advBtn = document.createElement('button');
+    advBtn.type = 'button';
+    advBtn.className = 'btn btn-xs btn-primary btn-advance-task';
+    advBtn.dataset.taskId = t.taskId;
+    advBtn.textContent = t.status === 'in_progress' ? '✓ 完成' : '▶ 开始';
+    advBtn.title = t.status === 'in_progress' ? '快速流转到已完成' : '快速流转到进行中';
+    advBtn.disabled = inFlight;
+    advBtn.addEventListener('click', () => {
+      updateTaskStatusFromUi(t.taskId, nextStatus);
+    });
+    footerActions.appendChild(advBtn);
+  }
+
+  const dispatchBtn = document.createElement('button');
+  dispatchBtn.type = 'button';
+  dispatchBtn.className = 'btn btn-xs btn-ghost btn-dispatch-task';
+  dispatchBtn.dataset.taskId = t.taskId;
+  dispatchBtn.textContent = '📣 派发';
+  dispatchBtn.title = '填入底部调度栏定向派发通知';
+  dispatchBtn.disabled = inFlight;
+  dispatchBtn.addEventListener('click', () => {
+    dispatchTaskToComposer(t);
+  });
+  footerActions.appendChild(dispatchBtn);
+
   const delBtn = document.createElement('button');
   delBtn.type = 'button';
   delBtn.className = 'btn btn-xs btn-ghost-danger btn-delete-task';
@@ -1409,10 +1683,31 @@ function buildTaskCardElement(t) {
   delBtn.addEventListener('click', () => {
     deleteTaskFromUi(t.taskId);
   });
+  footerActions.appendChild(delBtn);
 
-  footer.append(select, delBtn);
+  footer.append(select, footerActions);
   card.appendChild(footer);
   return card;
+}
+
+function createTasksEmptyActionsRow() {
+  const row = document.createElement('div');
+  row.className = 'tasks-empty-actions';
+
+  const newBtn = document.createElement('button');
+  newBtn.type = 'button';
+  newBtn.className = 'btn btn-xs btn-primary btn-empty-new-task';
+  newBtn.textContent = '+ 新建任务';
+  newBtn.addEventListener('click', () => openTaskModal());
+
+  const pbBtn = document.createElement('button');
+  pbBtn.type = 'button';
+  pbBtn.className = 'btn btn-xs btn-ghost btn-empty-playbook';
+  pbBtn.textContent = '⚡ 从协作剧本一键生成';
+  pbBtn.addEventListener('click', () => openPlaybookModal());
+
+  row.append(newBtn, pbBtn);
+  return row;
 }
 
 function renderTasksView(filteredTasks = getFilteredTasks()) {
@@ -1424,12 +1719,19 @@ function renderTasksView(filteredTasks = getFilteredTasks()) {
   }
 
   const isNarrow = window.innerWidth < 900;
+  els.tasksEmptyBanner.hidden = isNarrow || filteredTasks.length > 0;
+
   if (isNarrow && filteredTasks.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'empty-state';
-    empty.textContent = state.searchQuery
+    const textDiv = document.createElement('div');
+    textDiv.textContent = state.searchQuery
       ? '没有匹配当前搜索条件的任务'
-      : '暂无协同任务，可点击「+ 新建任务」创建';
+      : '暂无协同任务，可新建任务或从协作剧本一键生成';
+    empty.appendChild(textDiv);
+    if (!state.searchQuery) {
+      empty.appendChild(createTasksEmptyActionsRow());
+    }
     els.tasksList.replaceChildren(empty);
     return;
   }
@@ -1449,6 +1751,27 @@ function renderTasksView(filteredTasks = getFilteredTasks()) {
     const colEl = document.createElement('section');
     colEl.className = 'kanban-column';
     colEl.dataset.taskStatus = col.status;
+
+    colEl.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+      colEl.classList.add('is-drag-over');
+    });
+    colEl.addEventListener('dragleave', (e) => {
+      if (!colEl.contains(e.relatedTarget)) {
+        colEl.classList.remove('is-drag-over');
+      }
+    });
+    colEl.addEventListener('drop', (e) => {
+      e.preventDefault();
+      colEl.classList.remove('is-drag-over');
+      const taskId = e.dataTransfer?.getData('text/plain') || state.draggingTaskId;
+      state.draggingTaskId = null;
+      if (!taskId) return;
+      const existing = state.tasks.find((item) => item.taskId === taskId);
+      if (existing && existing.status === col.status) return;
+      updateTaskStatusFromUi(taskId, col.status);
+    });
 
     const colHead = document.createElement('div');
     colHead.className = 'kanban-col-header';
@@ -1479,7 +1802,9 @@ function renderTasksView(filteredTasks = getFilteredTasks()) {
   if (!renderedAny) {
     const empty = document.createElement('div');
     empty.className = 'empty-state';
-    empty.textContent = '当前筛选状态下暂无任务';
+    const textDiv = document.createElement('div');
+    textDiv.textContent = '当前筛选状态下暂无任务';
+    empty.append(textDiv, createTasksEmptyActionsRow());
     els.tasksList.replaceChildren(empty);
     return;
   }
@@ -1503,9 +1828,22 @@ function renderLocksView(filteredLocks = getFilteredLocks()) {
   if (filteredLocks.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'empty-state';
-    empty.textContent = state.searchQuery
+    const textDiv = document.createElement('div');
+    textDiv.textContent = state.searchQuery
       ? '没有匹配当前搜索条件的活跃文件锁'
-      : '当前暂无活跃文件锁（会话可通过 sync_lock 锁定待编辑文件）';
+      : '当前暂无活跃文件锁（可点击下方按钮人工上锁，或由会话调用 sync_lock 锁定）';
+    empty.appendChild(textDiv);
+    if (!state.searchQuery) {
+      const btnRow = document.createElement('div');
+      btnRow.className = 'tasks-empty-actions';
+      const addBtn = document.createElement('button');
+      addBtn.type = 'button';
+      addBtn.className = 'btn btn-xs btn-primary btn-empty-new-lock';
+      addBtn.textContent = '🔒 + 新增人工文件保护锁';
+      addBtn.addEventListener('click', () => openLockModal());
+      btnRow.appendChild(addBtn);
+      empty.appendChild(btnRow);
+    }
     els.locksList.replaceChildren(empty);
     return;
   }
@@ -1513,8 +1851,9 @@ function renderLocksView(filteredLocks = getFilteredLocks()) {
   const frag = document.createDocumentFragment();
   for (const lock of filteredLocks) {
     const isAdvisory = lock.mode === 'advisory';
+    const isHuman = Boolean(lock.isHumanLock || lock.ownerId === 'human-ui');
     const card = document.createElement('article');
-    card.className = `lock-card ${isAdvisory ? 'is-advisory' : 'is-exclusive'}`;
+    card.className = `lock-card ${isAdvisory ? 'is-advisory' : 'is-exclusive'}${isHuman ? ' is-human-lock' : ''}`;
     card.dataset.lockId = lock.lockId;
 
     const head = document.createElement('div');
@@ -1556,23 +1895,34 @@ function renderLocksView(filteredLocks = getFilteredLocks()) {
     const matchedSess = state.sessions.find((s) => s.conversationId === lock.ownerId);
     const ownerAlias = document.createElement('span');
     ownerAlias.className = 'msg-sender-alias';
-    ownerAlias.textContent = `@${lock.ownerAlias || matchedSess?.alias || getSessionAlias(lock.ownerId)}`;
+    ownerAlias.textContent = isHuman
+      ? `@${lock.ownerAlias || '人工保护'}`
+      : `@${lock.ownerAlias || matchedSess?.alias || getSessionAlias(lock.ownerId)}`;
     ownerGroup.appendChild(ownerAlias);
 
-    const stateSource = matchedSess || {
-      runState: lock.ownerRunState || 'idle',
-      status: (lock.ownerRunState === 'running' || lock.ownerRunState === 'watching') ? 'online' : 'idle',
-    };
-    const stMeta = sessionStateMeta(stateSource);
-    const stBadge = document.createElement('span');
-    stBadge.className = `status-badge ${stMeta.cls}`;
-    stBadge.textContent = stMeta.label;
-    ownerGroup.appendChild(stBadge);
+    if (isHuman) {
+      const humanBadge = document.createElement('span');
+      humanBadge.className = 'badge badge-human-lock';
+      humanBadge.textContent = '🛡 人工保护';
+      ownerGroup.appendChild(humanBadge);
+    } else {
+      const stateSource = matchedSess || {
+        runState: lock.ownerRunState || 'idle',
+        status: (lock.ownerRunState === 'running' || lock.ownerRunState === 'watching') ? 'online' : 'idle',
+      };
+      const stMeta = sessionStateMeta(stateSource);
+      const stBadge = document.createElement('span');
+      stBadge.className = `status-badge ${stMeta.cls}`;
+      stBadge.textContent = stMeta.label;
+      ownerGroup.appendChild(stBadge);
+    }
 
     if (lock.channel) {
       const chBadge = document.createElement('span');
       chBadge.className = 'badge badge-channel';
+      chBadge.dataset.channel = lock.channel;
       chBadge.textContent = getChannelLabel(lock.channel);
+      chBadge.title = `${getChannelLabel(lock.channel)} (${lock.channel})`;
       ownerGroup.appendChild(chBadge);
     }
 
@@ -1944,6 +2294,336 @@ function renderSearchBanner() {
   els.searchResultBanner.hidden = false;
 }
 
+function isOnboardingVisible() {
+  if (state.onboardingForcedOpen) return true;
+  if (state.uiPrefs?.onboardingDismissed) return false;
+  return !state.selectedTopicId && state.channelSubView === 'messages';
+}
+
+function renderOnboardingCard() {
+  const show = isOnboardingVisible();
+  els.onboardingCard.hidden = !show;
+  if (!show) {
+    els.onboardingCard.classList.remove('is-cheatsheet-open');
+    return;
+  }
+  els.onboardingCard.classList.toggle('is-cheatsheet-open', Boolean(state.cheatsheetExpanded));
+
+  const total = state.sessions.length;
+  const online = state.sessions.filter((s) => s.status === 'online').length;
+  const watching = state.sessions.filter((s) => s.runState === 'watching').length;
+  const idle = state.sessions.filter((s) => s.runState === 'idle').length;
+  const unnamed = state.sessions.filter((s) => (s.alias || '').startsWith('sess-')).length;
+  const wsGroups = state.channels.filter((c) => c.name && c.name.startsWith('ws:')).length;
+  const customGroups = state.channels.filter(
+    (c) => c.name && c.name !== 'global' && !c.name.startsWith('ws:')
+  ).length;
+
+  let tip = '';
+  if (total === 0) {
+    tip = '建议：打开任意 Antigravity 对话即可自动接入，也可复制下方常用口令让 AI 加入协作。';
+  } else if (unnamed > 0) {
+    tip = `建议：检测到 ${unnamed} 个未设角色会话（sess-*），先点「✏️ 给会话设角色」一眼区分前后端窗口。`;
+  } else if (watching === 0 && idle > 0) {
+    tip = `建议：当前有 ${idle} 个已空闲会话尚未开启 0-Token 值守，点「🌙 查看唤醒/值守方法」可随时唤醒调度。`;
+  } else if (state.tasks.length === 0 && total >= 2) {
+    tip = `建议：已有 ${total} 个会话就绪，点「⚡ 打开协作剧本」一键生成分工话题与任务看板。`;
+  } else {
+    tip = `建议：协同状态良好（${watching} 个值守待命中），可用下方快捷指令派单或为关键文件上人工保护锁。`;
+  }
+
+  const groupDesc = customGroups > 0
+    ? `${wsGroups} 个工作区分组 + ${customGroups} 个自定义群聊`
+    : `${wsGroups} 个工作区分组`;
+  els.onboardingLiveDiag.textContent =
+    `实时诊断：共 ${total} 个会话（在线 ${online} · 值守 ${watching} · 待设角色 ${unnamed} · ${groupDesc}）。${tip}`;
+
+  const canSendMessage = Boolean(state.hostCapabilities?.message);
+  els.btnOnboardingWatchCurrent.hidden = !canSendMessage;
+
+  els.btnToggleCheatsheet.setAttribute('aria-expanded', String(state.cheatsheetExpanded));
+  els.btnToggleCheatsheet.textContent = state.cheatsheetExpanded
+    ? '📖 常用对话口令（点一下复制） ▴'
+    : '📖 常用对话口令（点一下复制） ▾';
+  els.onboardingCheatsheetBody.hidden = !state.cheatsheetExpanded;
+}
+
+async function setUiPref(key, value) {
+  const boolVal = Boolean(value);
+  if (state.uiPrefs) {
+    state.uiPrefs[key] = boolVal;
+  }
+  if (key === 'onboardingDismissed' && boolVal) {
+    state.onboardingForcedOpen = false;
+  }
+  renderAll();
+  try {
+    const res = await app.callServerTool({
+      name: 'app_set_ui_pref',
+      arguments: { key, value: boolVal },
+    });
+    if (res?.isError) {
+      throw new Error(extractResultText(res) || '保存界面偏好失败');
+    }
+    const sc = res?.structuredContent;
+    if (sc?.uiPrefs && typeof sc.uiPrefs === 'object') {
+      state.uiPrefs = {
+        onboardingDismissed: Boolean(sc.uiPrefs.onboardingDismissed),
+        collapseFileEdits: sc.uiPrefs.collapseFileEdits !== false,
+        hideBlankIdleSessions: Boolean(sc.uiPrefs.hideBlankIdleSessions),
+      };
+    } else if (sc?.snapshot) {
+      applySnapshot(sc.snapshot);
+      return;
+    }
+    renderAll();
+  } catch (err) {
+    showToast(`保存偏好失败：${err instanceof Error ? err.message : String(err)}`, 'warning');
+  }
+}
+
+function buildMessageCardElement(m, { canModelContext, canSendMessage }) {
+  const card = document.createElement('article');
+  const classes = ['msg-card'];
+  if (m.priority === 'urgent') classes.push('is-urgent');
+  if (m.kind === 'file_edit') classes.push('is-file-edit');
+  if (m.kind === 'conflict') classes.push('is-conflict');
+  if (m.senderId === 'human-ui') classes.push('is-human');
+  card.className = classes.join(' ');
+  card.dataset.seq = String(m.seq);
+
+  const header = document.createElement('div');
+  header.className = 'msg-header';
+
+  const senderGroup = document.createElement('div');
+  senderGroup.className = 'msg-sender-group';
+
+  const matchedSession = state.sessions.find(
+    (s) => s.conversationId === m.senderId || (m.senderAlias && s.alias === m.senderAlias)
+  );
+  const aliasEl = document.createElement('span');
+  aliasEl.className = 'msg-sender-alias';
+  aliasEl.textContent = m.senderAlias || '未知会话';
+  if (matchedSession) {
+    const isActiveSender = state.selectedSessionId === matchedSession.conversationId;
+    aliasEl.classList.add('is-clickable');
+    if (isActiveSender) aliasEl.classList.add('is-selected');
+    aliasEl.setAttribute('role', 'button');
+    aliasEl.tabIndex = 0;
+    aliasEl.title = isActiveSender
+      ? `点击取消筛选会话：${matchedSession.alias}`
+      : `点击筛选会话：${matchedSession.alias}`;
+    aliasEl.addEventListener('click', () => {
+      toggleSessionSelection(matchedSession);
+    });
+    aliasEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        toggleSessionSelection(matchedSession);
+      }
+    });
+  }
+
+  const idEl = document.createElement('span');
+  idEl.className = 'msg-sender-id';
+  idEl.textContent = m.senderId === 'human-ui' ? '人工' : (m.senderId || '').slice(0, 6);
+
+  const badges = document.createElement('span');
+  badges.className = 'msg-badges';
+
+  const chBadge = document.createElement('button');
+  chBadge.type = 'button';
+  chBadge.className = 'badge badge-channel';
+  chBadge.dataset.channel = m.channel;
+  const chLabel = getChannelLabel(m.channel);
+  chBadge.textContent = chLabel;
+  chBadge.title = `切换到频道 ${chLabel} (${m.channel})`;
+  chBadge.addEventListener('click', () => {
+    selectChannel(m.channel);
+  });
+  badges.appendChild(chBadge);
+
+  if (m.topicId && !state.selectedTopicId) {
+    const topicBadge = document.createElement('button');
+    topicBadge.type = 'button';
+    topicBadge.className = 'badge badge-topic';
+    topicBadge.dataset.topicId = m.topicId;
+    topicBadge.textContent = `💬 ${m.topicTitle || m.topicId}`;
+    topicBadge.title = `进入话题：${m.topicTitle || m.topicId}`;
+    topicBadge.addEventListener('click', () => {
+      openTopic(m.topicId);
+    });
+    badges.appendChild(topicBadge);
+  }
+
+  const kMeta = kindLabel(m.kind);
+  const kindBadge = document.createElement('span');
+  kindBadge.className = `badge ${kMeta.cls}`.trim();
+  kindBadge.textContent = kMeta.text;
+  badges.appendChild(kindBadge);
+
+  if (m.priority === 'urgent') {
+    const urgBadge = document.createElement('span');
+    urgBadge.className = 'badge badge-urgent';
+    urgBadge.textContent = '紧急';
+    badges.appendChild(urgBadge);
+  }
+
+  if (m.requireAck) {
+    const reqAckBadge = document.createElement('span');
+    reqAckBadge.className = 'badge badge-require-ack';
+    reqAckBadge.textContent = '需回执';
+    badges.appendChild(reqAckBadge);
+  }
+
+  if (m.toSession) {
+    const toBadge = document.createElement('span');
+    toBadge.className = 'badge badge-direct';
+    toBadge.textContent = `@定向 ${m.toSession}`;
+    badges.appendChild(toBadge);
+  }
+
+  const deliveryBadge = buildDeliveryBadge(m);
+  if (deliveryBadge) {
+    badges.appendChild(deliveryBadge);
+  }
+
+  senderGroup.append(aliasEl, idEl, badges);
+
+  const timeEl = document.createElement('span');
+  timeEl.className = 'msg-time';
+  timeEl.textContent = `#${m.seq} · ${formatClock(m.createdAt)}`;
+  timeEl.title = formatFullDateTime(m.createdAt);
+
+  header.append(senderGroup, timeEl);
+
+  const bodyEl = document.createElement('div');
+  bodyEl.className = 'msg-body';
+  renderMessageBodyDom(m.body || '', bodyEl);
+
+  const ackBar = buildAckBar(m);
+
+  const actions = document.createElement('div');
+  actions.className = 'msg-actions';
+
+  if (canModelContext) {
+    const ctxBtn = document.createElement('button');
+    ctxBtn.type = 'button';
+    ctxBtn.className = 'btn btn-xs btn-ghost';
+    ctxBtn.textContent = '挂为上下文';
+    ctxBtn.addEventListener('click', () => attachMessageAsContext(m, ctxBtn));
+    actions.appendChild(ctxBtn);
+  }
+
+  if (canSendMessage) {
+    const pushBtn = document.createElement('button');
+    pushBtn.type = 'button';
+    pushBtn.className = 'btn btn-xs btn-ghost';
+    pushBtn.textContent = '推入当前会话';
+    pushBtn.addEventListener('click', () => pushMessageToConversation(m, pushBtn));
+    actions.appendChild(pushBtn);
+  }
+
+  const replyBtn = document.createElement('button');
+  replyBtn.type = 'button';
+  replyBtn.className = 'btn btn-xs btn-ghost';
+  replyBtn.textContent = '@回复';
+  replyBtn.addEventListener('click', () => {
+    focusReplyTo(m.senderAlias || m.senderId, m.channel);
+  });
+  actions.appendChild(replyBtn);
+
+  if (m.kind !== 'file_edit') {
+    const toTaskBtn = document.createElement('button');
+    toTaskBtn.type = 'button';
+    toTaskBtn.className = 'btn btn-xs btn-ghost btn-msg-to-task';
+    toTaskBtn.textContent = '📌 转为任务';
+    toTaskBtn.title = '将该消息内容转为看板任务';
+    toTaskBtn.addEventListener('click', () => openTaskModalFromMessage(m));
+
+    const toTopicBtn = document.createElement('button');
+    toTopicBtn.type = 'button';
+    toTopicBtn.className = 'btn btn-xs btn-ghost btn-msg-to-topic';
+    toTopicBtn.textContent = '💬 发起话题';
+    toTopicBtn.title = '基于该消息发起专题讨论话题';
+    toTopicBtn.addEventListener('click', () => openTopicModalFromMessage(m));
+
+    actions.append(toTaskBtn, toTopicBtn);
+  }
+
+  if (ackBar) {
+    card.append(header, bodyEl, ackBar, actions);
+  } else {
+    card.append(header, bodyEl, actions);
+  }
+  return card;
+}
+
+function buildFileEditFoldCard(run, { canModelContext, canSendMessage }) {
+  const foldKey = String(run[0].seq);
+  const expanded = state.expandedFoldKeys.has(foldKey);
+
+  const card = document.createElement('article');
+  card.className = `file-edit-fold-card${expanded ? ' is-expanded' : ''}`;
+  card.dataset.foldKey = foldKey;
+
+  const head = document.createElement('div');
+  head.className = 'file-edit-fold-head';
+
+  const summary = document.createElement('div');
+  summary.className = 'file-edit-fold-summary';
+
+  const badge = document.createElement('span');
+  badge.className = 'badge badge-file';
+  badge.textContent = '文件刷屏折叠';
+
+  const authors = Array.from(new Set(run.map((m) => m.senderAlias).filter(Boolean)));
+  const authorLabel = authors.length > 0 ? ` · ${authors.slice(0, 3).join('、')}${authors.length > 3 ? '等' : ''}` : '';
+  const textSpan = document.createElement('span');
+  textSpan.textContent = `📝 连续 ${run.length} 次文件编辑记录${authorLabel}`;
+
+  const rangeSpan = document.createElement('span');
+  rangeSpan.className = 'msg-time';
+  rangeSpan.textContent = `#${run[0].seq}-#${run[run.length - 1].seq}`;
+
+  summary.append(badge, textSpan, rangeSpan);
+
+  const toggleBtn = document.createElement('button');
+  toggleBtn.type = 'button';
+  toggleBtn.className = 'btn btn-xs btn-ghost btn-toggle-fold';
+  toggleBtn.textContent = expanded ? '[收起]' : '[展开明细]';
+  toggleBtn.setAttribute('aria-expanded', String(expanded));
+
+  const toggleFold = () => {
+    if (state.expandedFoldKeys.has(foldKey)) {
+      state.expandedFoldKeys.delete(foldKey);
+    } else {
+      state.expandedFoldKeys.add(foldKey);
+    }
+    renderTimeline();
+  };
+
+  head.addEventListener('click', toggleFold);
+  toggleBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    toggleFold();
+  });
+
+  head.append(summary, toggleBtn);
+  card.appendChild(head);
+
+  if (expanded) {
+    const itemsWrap = document.createElement('div');
+    itemsWrap.className = 'file-edit-fold-items';
+    for (const m of run) {
+      itemsWrap.appendChild(buildMessageCardElement(m, { canModelContext, canSendMessage }));
+    }
+    card.appendChild(itemsWrap);
+  }
+
+  return card;
+}
+
 function renderTimeline({ scrollToBottom = false } = {}) {
   renderSearchBanner();
   const prevScrollTop = els.timelineScroll.scrollTop;
@@ -1964,7 +2644,12 @@ function renderTimeline({ scrollToBottom = false } = {}) {
     els.messagesCount.textContent = String(messages.length);
   }
 
-  els.kindFilterGroup.hidden = inTopicsList || inTasksView || inLocksView;
+  const hideFilters = inTopicsList || inTasksView || inLocksView;
+  els.kindFilterGroup.hidden = hideFilters;
+  const collapseEdits = state.uiPrefs?.collapseFileEdits !== false;
+  els.btnFoldEdits.hidden = hideFilters;
+  els.btnFoldEdits.classList.toggle('is-active', collapseEdits);
+  els.btnFoldEdits.setAttribute('aria-pressed', String(collapseEdits));
 
   if (state.selectedTopicId) {
     const chLabel = getChannelLabel(activeTopic?.channel || state.selectedChannel);
@@ -2011,164 +2696,29 @@ function renderTimeline({ scrollToBottom = false } = {}) {
 
   const canModelContext = Boolean(state.hostCapabilities?.updateModelContext);
   const canSendMessage = Boolean(state.hostCapabilities?.message);
+  const shouldFold = collapseEdits && state.kindFilter !== 'file_edit';
 
   const frag = document.createDocumentFragment();
-  for (const m of messages) {
-    const card = document.createElement('article');
-    const classes = ['msg-card'];
-    if (m.priority === 'urgent') classes.push('is-urgent');
-    if (m.kind === 'file_edit') classes.push('is-file-edit');
-    if (m.kind === 'conflict') classes.push('is-conflict');
-    if (m.senderId === 'human-ui') classes.push('is-human');
-    card.className = classes.join(' ');
-    card.dataset.seq = String(m.seq);
-
-    const header = document.createElement('div');
-    header.className = 'msg-header';
-
-    const senderGroup = document.createElement('div');
-    senderGroup.className = 'msg-sender-group';
-
-    const matchedSession = state.sessions.find(
-      (s) => s.conversationId === m.senderId || (m.senderAlias && s.alias === m.senderAlias)
-    );
-    const aliasEl = document.createElement('span');
-    aliasEl.className = 'msg-sender-alias';
-    aliasEl.textContent = m.senderAlias || '未知会话';
-    if (matchedSession) {
-      const isActiveSender = state.selectedSessionId === matchedSession.conversationId;
-      aliasEl.classList.add('is-clickable');
-      if (isActiveSender) aliasEl.classList.add('is-selected');
-      aliasEl.setAttribute('role', 'button');
-      aliasEl.tabIndex = 0;
-      aliasEl.title = isActiveSender
-        ? `点击取消筛选会话：${matchedSession.alias}`
-        : `点击筛选会话：${matchedSession.alias}`;
-      aliasEl.addEventListener('click', () => {
-        toggleSessionSelection(matchedSession);
-      });
-      aliasEl.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault();
-          toggleSessionSelection(matchedSession);
-        }
-      });
+  let i = 0;
+  while (i < messages.length) {
+    const m = messages[i];
+    if (shouldFold && m.kind === 'file_edit') {
+      const run = [m];
+      let j = i + 1;
+      while (j < messages.length && messages[j].kind === 'file_edit') {
+        run.push(messages[j]);
+        j += 1;
+      }
+      if (run.length >= 2) {
+        frag.appendChild(buildFileEditFoldCard(run, { canModelContext, canSendMessage }));
+      } else {
+        frag.appendChild(buildMessageCardElement(m, { canModelContext, canSendMessage }));
+      }
+      i = j;
+      continue;
     }
-
-    const idEl = document.createElement('span');
-    idEl.className = 'msg-sender-id';
-    idEl.textContent = m.senderId === 'human-ui' ? '人工' : (m.senderId || '').slice(0, 6);
-
-    const badges = document.createElement('span');
-    badges.className = 'msg-badges';
-
-    const chBadge = document.createElement('button');
-    chBadge.type = 'button';
-    chBadge.className = 'badge badge-channel';
-    const chLabel = getChannelLabel(m.channel);
-    chBadge.textContent = chLabel;
-    chBadge.title = `切换到频道 ${chLabel}`;
-    chBadge.addEventListener('click', () => {
-      selectChannel(m.channel);
-    });
-    badges.appendChild(chBadge);
-
-    if (m.topicId && !state.selectedTopicId) {
-      const topicBadge = document.createElement('button');
-      topicBadge.type = 'button';
-      topicBadge.className = 'badge badge-topic';
-      topicBadge.dataset.topicId = m.topicId;
-      topicBadge.textContent = `💬 ${m.topicTitle || m.topicId}`;
-      topicBadge.title = `进入话题：${m.topicTitle || m.topicId}`;
-      topicBadge.addEventListener('click', () => {
-        openTopic(m.topicId);
-      });
-      badges.appendChild(topicBadge);
-    }
-
-    const kMeta = kindLabel(m.kind);
-    const kindBadge = document.createElement('span');
-    kindBadge.className = `badge ${kMeta.cls}`.trim();
-    kindBadge.textContent = kMeta.text;
-    badges.appendChild(kindBadge);
-
-    if (m.priority === 'urgent') {
-      const urgBadge = document.createElement('span');
-      urgBadge.className = 'badge badge-urgent';
-      urgBadge.textContent = '紧急';
-      badges.appendChild(urgBadge);
-    }
-
-    if (m.requireAck) {
-      const reqAckBadge = document.createElement('span');
-      reqAckBadge.className = 'badge badge-require-ack';
-      reqAckBadge.textContent = '需回执';
-      badges.appendChild(reqAckBadge);
-    }
-
-    if (m.toSession) {
-      const toBadge = document.createElement('span');
-      toBadge.className = 'badge badge-direct';
-      toBadge.textContent = `@定向 ${m.toSession}`;
-      badges.appendChild(toBadge);
-    }
-
-    const deliveryBadge = buildDeliveryBadge(m);
-    if (deliveryBadge) {
-      badges.appendChild(deliveryBadge);
-    }
-
-    senderGroup.append(aliasEl, idEl, badges);
-
-    const timeEl = document.createElement('span');
-    timeEl.className = 'msg-time';
-    timeEl.textContent = `#${m.seq} · ${formatClock(m.createdAt)}`;
-    timeEl.title = formatFullDateTime(m.createdAt);
-
-    header.append(senderGroup, timeEl);
-
-    const bodyEl = document.createElement('div');
-    bodyEl.className = 'msg-body';
-    renderMessageBodyDom(m.body || '', bodyEl);
-
-    const ackBar = buildAckBar(m);
-
-    const actions = document.createElement('div');
-    actions.className = 'msg-actions';
-
-    if (canModelContext) {
-      const ctxBtn = document.createElement('button');
-      ctxBtn.type = 'button';
-      ctxBtn.className = 'btn btn-xs btn-ghost';
-      ctxBtn.textContent = '挂为上下文';
-      ctxBtn.addEventListener('click', () => attachMessageAsContext(m, ctxBtn));
-      actions.appendChild(ctxBtn);
-    }
-
-    if (canSendMessage) {
-      const pushBtn = document.createElement('button');
-      pushBtn.type = 'button';
-      pushBtn.className = 'btn btn-xs btn-ghost';
-      pushBtn.textContent = '推入当前会话';
-      pushBtn.addEventListener('click', () => pushMessageToConversation(m, pushBtn));
-      actions.appendChild(pushBtn);
-    }
-
-    const replyBtn = document.createElement('button');
-    replyBtn.type = 'button';
-    replyBtn.className = 'btn btn-xs btn-ghost';
-    replyBtn.textContent = '@回复';
-    replyBtn.addEventListener('click', () => {
-      focusReplyTo(m.senderAlias || m.senderId, m.channel);
-    });
-    actions.appendChild(replyBtn);
-
-    if (ackBar) {
-      card.append(header, bodyEl, ackBar, actions);
-    } else {
-      card.append(header, bodyEl, actions);
-    }
-    frag.appendChild(card);
+    frag.appendChild(buildMessageCardElement(m, { canModelContext, canSendMessage }));
+    i += 1;
   }
 
   els.timelineList.replaceChildren(frag);
@@ -2356,6 +2906,7 @@ function renderAll({ scrollToBottom = false } = {}) {
   renderTopbar();
   renderChannelTabs();
   renderSessions();
+  renderOnboardingCard();
   renderChannelContextAndTopics();
   renderTopicThreadHeader();
   renderTimeline({ scrollToBottom });
@@ -2401,6 +2952,7 @@ function setChannelSubView(view) {
     nextView = 'messages';
   }
   state.channelSubView = nextView;
+  state.onboardingForcedOpen = false;
   state.selectedTopicId = null;
   state.resolveBarOpen = false;
   state.clearConfirmChannel = null;
@@ -2843,7 +3395,11 @@ function buildMarkdownExport() {
     return lines.join('\n');
   }
 
-  const scopeLabel = state.selectedChannel === '__all__' ? '全部频道' : getChannelLabel(state.selectedChannel);
+  const scopeLabel = state.selectedChannel === '__all__'
+    ? '全部频道'
+    : (state.selectedChannel === 'global'
+      ? '#global'
+      : `${getChannelLabel(state.selectedChannel)} (#${state.selectedChannel})`);
   const sessions = getFilteredSessions();
   const lines = [
     `# 多会话同步记录（${scopeLabel}）`,
@@ -3038,29 +3594,431 @@ async function submitChannelModal() {
   }
 }
 
-function openTopicModal() {
-  const chNames = Array.from(new Set([
+function buildChannelNamesList() {
+  return Array.from(new Set([
     ...state.channels.map((c) => c.name),
     state.selectedChannel !== '__all__' ? state.selectedChannel : '',
     state.composerChannel || 'global',
   ].filter(Boolean)));
+}
 
-  const optFrag = document.createDocumentFragment();
+function populateChannelSelect(selectEl, preferredChannel = '') {
+  const chNames = buildChannelNamesList();
+  const frag = document.createDocumentFragment();
   for (const name of chNames) {
     const opt = document.createElement('option');
     opt.value = name;
     opt.textContent = getChannelLabel(name);
-    optFrag.appendChild(opt);
+    frag.appendChild(opt);
   }
-  els.selectTopicChannel.replaceChildren(optFrag);
-  const defaultCh = state.selectedChannel !== '__all__'
-    ? state.selectedChannel
-    : (chNames.includes(state.composerChannel) ? state.composerChannel : chNames[0]);
-  els.selectTopicChannel.value = defaultCh;
+  selectEl.replaceChildren(frag);
+  const chosen = (preferredChannel && chNames.includes(preferredChannel))
+    ? preferredChannel
+    : (state.selectedChannel !== '__all__' && chNames.includes(state.selectedChannel)
+      ? state.selectedChannel
+      : (chNames.includes(state.composerChannel) ? state.composerChannel : (chNames[0] || 'global')));
+  selectEl.value = chosen;
+  return chosen;
+}
 
-  els.inputTopicTitle.value = '';
-  els.inputTopicInitial.value = '';
-  renderMemberCheckboxes(els.topicModalMembers, new Set(), { channelForTag: defaultCh });
+function prefillProgressInquiry(session) {
+  if (!session) return;
+  const alias = session.alias || session.shortId || session.conversationId;
+  state.composerTarget = alias;
+  const syncChannel = session.defaultChannel || (Array.isArray(session.channels) ? session.channels[0] : '');
+  if (syncChannel) {
+    state.composerChannel = syncChannel;
+    state.composerChannelTouched = true;
+  }
+  state.composerRequireAck = true;
+  els.composerInput.value = `@${alias} 请同步当前进度、已完成项以及是否存在阻塞？`;
+  renderComposer();
+  els.composerInput.focus();
+}
+
+function dispatchTaskToComposer(task) {
+  if (!task) return;
+  if (task.channel) {
+    state.composerChannel = task.channel;
+    state.composerChannelTouched = true;
+  }
+  const assigneeAlias = task.assigneeAlias || (task.assigneeId ? getSessionAlias(task.assigneeId) : '');
+  if (assigneeAlias && assigneeAlias !== '人工调度') {
+    state.composerTarget = assigneeAlias;
+  }
+  state.composerRequireAck = true;
+  if (task.priority === 'urgent') {
+    state.composerPriority = 'urgent';
+  }
+  const targetPrefix = assigneeAlias ? `@${assigneeAlias} ` : '';
+  const descPart = task.description ? `：${task.description}` : '';
+  els.composerInput.value = `${targetPrefix}请推进协同任务「${task.title}」(${task.taskId})${descPart}`;
+  renderComposer();
+  els.composerInput.focus();
+  showToast(`已将任务「${task.title}」填入底部调度栏，按发送即可派发`, 'info');
+}
+
+function applyQuickChip(chipKey) {
+  const tpl = QUICK_CHIP_TEMPLATES[chipKey];
+  if (!tpl) return;
+  const target = (state.composerTarget || '').trim();
+  const prefix = target ? `@${target} ` : '';
+  els.composerInput.value = `${prefix}${tpl.text}`;
+  if (tpl.requireAck) {
+    state.composerRequireAck = true;
+  }
+  renderComposer();
+  els.composerInput.focus();
+}
+
+async function sendWatchPromptToCurrent(triggerBtn = null) {
+  if (!state.hostCapabilities?.message) {
+    openWakeupModal();
+    return;
+  }
+  if (triggerBtn) triggerBtn.disabled = true;
+  try {
+    const res = await app.sendMessage({
+      role: 'user',
+      content: [{ type: 'text', text: STANDBY_WATCH_PROMPT }],
+    });
+    if (res?.isError) {
+      showToast('当前宿主拒绝发送值守指令到会话', 'danger');
+    } else {
+      showToast('已向当前会话发送值守启动口令', 'success');
+    }
+  } catch (err) {
+    showToast(`发送失败：${err instanceof Error ? err.message : String(err)}`, 'danger');
+  } finally {
+    if (triggerBtn) triggerBtn.disabled = false;
+  }
+}
+
+async function spawnNewCollaborativeSession(customPrompt = '', triggerBtn = null) {
+  if (!state.hostCapabilities?.message) {
+    showToast('当前表面不支持拉起新会话（请在侧栏协同模式使用）', 'warning');
+    return;
+  }
+  if (triggerBtn) triggerBtn.disabled = true;
+  const targetCh = state.selectedChannel !== '__all__' ? state.selectedChannel : (state.composerChannel || 'global');
+  const targetSess = state.wakeupTargetSessionId
+    ? state.sessions.find((s) => s.conversationId === state.wakeupTargetSessionId)
+    : null;
+  const targetHint = targetSess ? `（接力协同 @${targetSess.alias || targetSess.shortId}）` : '';
+  const text = customPrompt || `请加入频道 ${targetCh}，${STANDBY_WATCH_PROMPT}${targetHint}。`;
+  try {
+    const res = await app.sendMessage({
+      role: 'user',
+      content: [{ type: 'text', text }],
+      _meta: { 'com.google.antigravity/message': { target: 'new' } },
+    });
+    if (res?.isError) {
+      showToast('宿主拒绝拉起新协同会话', 'danger');
+    } else {
+      showToast('已拉起新后台协同会话并发送值守指令', 'success');
+    }
+  } catch (err) {
+    showToast(`拉起新会话失败：${err instanceof Error ? err.message : String(err)}`, 'danger');
+  } finally {
+    if (triggerBtn) triggerBtn.disabled = false;
+  }
+}
+
+function openWakeupModal(targetSession = null) {
+  const sess = (targetSession && typeof targetSession === 'object' && targetSession.conversationId)
+    ? targetSession
+    : null;
+  state.wakeupTargetSessionId = sess ? sess.conversationId : null;
+  if (sess) {
+    const meta = sessionStateMeta(sess);
+    els.wakeupModalTargetHint.textContent =
+      `目标会话：@${sess.alias || sess.shortId} (${sess.shortId || sess.conversationId.slice(0, 6)}) · 当前状态：${meta.label}。可将下方口令发给该会话窗口激活值守：`;
+    els.wakeupModalTargetHint.hidden = false;
+  } else {
+    els.wakeupModalTargetHint.textContent = '';
+    els.wakeupModalTargetHint.hidden = true;
+  }
+  els.wakeupCommandText.value = STANDBY_WATCH_PROMPT;
+  const canSendMessage = Boolean(state.hostCapabilities?.message);
+  els.wakeupAuxActions.hidden = !canSendMessage;
+  els.wakeupModal.hidden = false;
+}
+
+function closeWakeupModal() {
+  els.wakeupModal.hidden = true;
+  state.wakeupTargetSessionId = null;
+}
+
+function setSelectedPlaybook(playbookId) {
+  const id = PLAYBOOK_LABELS[playbookId] ? playbookId : 'coder_reviewer';
+  state.selectedPlaybookId = id;
+  for (const card of els.playbookScenarios.querySelectorAll('.playbook-card')) {
+    const active = card.dataset.playbookId === id;
+    card.classList.toggle('is-selected', active);
+    card.setAttribute('aria-pressed', String(active));
+  }
+}
+
+function openPlaybookModal(preferredPlaybookId = null) {
+  const chosenId = (typeof preferredPlaybookId === 'string' && PLAYBOOK_LABELS[preferredPlaybookId])
+    ? preferredPlaybookId
+    : (state.selectedPlaybookId || 'coder_reviewer');
+  setSelectedPlaybook(chosenId);
+
+  const defaultCh = populateChannelSelect(els.selectPlaybookChannel);
+  els.inputPlaybookGoal.value = '';
+
+  const preselected = new Set();
+  for (const s of state.sessions) {
+    const inChannel = Array.isArray(s.channels) && s.channels.includes(defaultCh);
+    if (inChannel || s.status === 'online') {
+      preselected.add(s.conversationId);
+    }
+  }
+  renderMemberCheckboxes(els.playbookModalMembers, preselected, { channelForTag: defaultCh });
+
+  const canSendMessage = Boolean(state.hostCapabilities?.message);
+  els.chkPlaybookSpawnNewWrap.hidden = !canSendMessage;
+  els.chkPlaybookSpawnNew.checked = false;
+
+  els.playbookModal.hidden = false;
+  els.inputPlaybookGoal.focus();
+}
+
+function closePlaybookModal(force = false) {
+  if (state.modalSubmitInFlight && !force) return;
+  els.playbookModal.hidden = true;
+}
+
+async function submitPlaybookModal() {
+  if (state.modalSubmitInFlight) return;
+  const playbookId = state.selectedPlaybookId || 'coder_reviewer';
+  const channel = els.selectPlaybookChannel.value || 'global';
+  const customGoal = els.inputPlaybookGoal.value.trim();
+  const memberIds = getCheckedMemberIds(els.playbookModalMembers);
+  const shouldSpawnNew = Boolean(state.hostCapabilities?.message && els.chkPlaybookSpawnNew.checked);
+
+  state.modalSubmitInFlight = true;
+  els.btnSubmitPlaybook.disabled = true;
+  els.btnSubmitPlaybook.textContent = '启动中…';
+  try {
+    const res = await app.callServerTool({
+      name: 'app_apply_playbook',
+      arguments: {
+        playbookId,
+        channel,
+        memberIds,
+        customGoal,
+      },
+    });
+    if (res?.isError) {
+      throw new Error(extractResultText(res) || '启动协作剧本失败');
+    }
+    const structured = res?.structuredContent;
+    const applied = structured?.applied;
+    closePlaybookModal(true);
+    if (structured?.snapshot) {
+      applySnapshot(structured.snapshot, { forceScroll: true });
+    } else {
+      await refreshSnapshot({ full: true });
+    }
+    if (applied?.topic?.topicId) {
+      openTopic(applied.topic.topicId);
+    } else if (applied?.channel) {
+      selectChannel(applied.channel);
+    }
+    const label = PLAYBOOK_LABELS[playbookId] || playbookId;
+    showToast(`已启动「${label}」协作流：创建话题与 3 项关联任务`, 'success');
+
+    if (shouldSpawnNew) {
+      const topicTitle = applied?.topic?.title || label;
+      await spawnNewCollaborativeSession(
+        `请加入频道 ${applied?.channel || channel} 的话题「${topicTitle}」(${applied?.topic?.topicId || ''})，读取未读任务并开启后台值守模式（cli.mjs watch）。`
+      );
+    }
+  } catch (err) {
+    showToast(`启动协作剧本失败：${err instanceof Error ? err.message : String(err)}`, 'danger');
+  } finally {
+    state.modalSubmitInFlight = false;
+    els.btnSubmitPlaybook.disabled = false;
+    els.btnSubmitPlaybook.textContent = '🚀 一键启动协作流';
+  }
+}
+
+function renderLockQuickFiles() {
+  const seen = new Set();
+  const files = [];
+  for (const s of state.sessions) {
+    for (const fp of (s.lastEditedFiles || [])) {
+      if (!fp || seen.has(fp)) continue;
+      seen.add(fp);
+      files.push(fp);
+    }
+  }
+  if (files.length === 0) {
+    els.lockQuickFilesWrap.hidden = true;
+    els.lockQuickFiles.replaceChildren();
+    return;
+  }
+  const frag = document.createDocumentFragment();
+  for (const fp of files.slice(0, 12)) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'mini-pill';
+    btn.textContent = pathBasename(fp) || fp;
+    btn.title = fp;
+    btn.addEventListener('click', () => {
+      const current = els.inputLockPaths.value.trim();
+      if (!current) {
+        els.inputLockPaths.value = fp;
+      } else {
+        const parts = current.split(/[\r\n,]+/).map((x) => x.trim()).filter(Boolean);
+        if (!parts.includes(fp)) {
+          parts.push(fp);
+          els.inputLockPaths.value = parts.join(', ');
+        }
+      }
+      els.inputLockPaths.focus();
+    });
+    frag.appendChild(btn);
+  }
+  els.lockQuickFiles.replaceChildren(frag);
+  els.lockQuickFilesWrap.hidden = false;
+}
+
+function openLockModal(opts = {}) {
+  const cfg = (opts && typeof opts === 'object' && !(opts instanceof Event)) ? opts : {};
+  els.inputLockPaths.value = typeof cfg.path === 'string' ? cfg.path : '';
+  state.pendingLockWorkspace = typeof cfg.workspace === 'string' ? cfg.workspace : '';
+  els.selectLockMode.value = cfg.mode === 'advisory' ? 'advisory' : 'exclusive';
+  els.selectLockTtl.value = String(cfg.ttlSec || 1800);
+  els.inputLockReason.value = typeof cfg.reason === 'string' ? cfg.reason : '';
+  populateChannelSelect(els.selectLockChannel, cfg.channel || '');
+  renderLockQuickFiles();
+  els.lockModal.hidden = false;
+  els.inputLockPaths.focus();
+}
+
+function closeLockModal(force = false) {
+  if (state.modalSubmitInFlight && !force) return;
+  els.lockModal.hidden = true;
+  state.pendingLockWorkspace = '';
+}
+
+async function submitLockModal() {
+  if (state.modalSubmitInFlight) return;
+  const rawPaths = els.inputLockPaths.value
+    .split(/[\r\n,]+/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (rawPaths.length === 0) {
+    showToast('请输入要锁定的文件路径或通配符模式', 'warning');
+    els.inputLockPaths.focus();
+    return;
+  }
+  const channel = els.selectLockChannel.value || 'global';
+  const mode = els.selectLockMode.value === 'advisory' ? 'advisory' : 'exclusive';
+  const ttlSec = Number(els.selectLockTtl.value) || 1800;
+  const reason = els.inputLockReason.value.trim();
+  const workspace = state.pendingLockWorkspace || '';
+
+  state.modalSubmitInFlight = true;
+  els.btnSubmitLock.disabled = true;
+  els.btnSubmitLock.textContent = '上锁中…';
+  try {
+    const args = { paths: rawPaths, channel, mode, ttlSec, reason };
+    if (workspace) args.workspace = workspace;
+    const res = await app.callServerTool({
+      name: 'app_acquire_lock',
+      arguments: args,
+    });
+    if (res?.isError) {
+      throw new Error(extractResultText(res) || '创建人工保护锁失败');
+    }
+    const structured = res?.structuredContent;
+    if (structured && structured.ok === false) {
+      const firstConflict = Array.isArray(structured.conflicts) ? structured.conflicts[0] : null;
+      const conflictMsg = firstConflict
+        ? `与 @${firstConflict.ownerAlias || firstConflict.ownerId} 持有的 ${firstConflict.pathPattern} 冲突`
+        : '存在独占锁冲突';
+      showToast(`无法上锁：${conflictMsg}`, 'danger');
+      if (structured.snapshot) applySnapshot(structured.snapshot);
+      return;
+    }
+    closeLockModal(true);
+    state.selectedTopicId = null;
+    if (state.selectedChannel !== '__all__' && state.selectedChannel !== channel) {
+      state.selectedChannel = channel;
+      state.unreadByChannel.set(channel, 0);
+    }
+    state.channelSubView = 'locks';
+    if (structured?.snapshot) {
+      applySnapshot(structured.snapshot);
+    } else {
+      await refreshSnapshot({ full: true });
+    }
+    const count = Array.isArray(structured?.acquired) ? structured.acquired.length : rawPaths.length;
+    showToast(`已添加人工保护锁（${count} 条规则）`, 'success');
+  } catch (err) {
+    showToast(`上锁失败：${err instanceof Error ? err.message : String(err)}`, 'danger');
+  } finally {
+    state.modalSubmitInFlight = false;
+    els.btnSubmitLock.disabled = false;
+    els.btnSubmitLock.textContent = '🛡 确认上锁';
+  }
+}
+
+function summarizeMessageTitle(body, maxLen = 72) {
+  const firstLine = String(body || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .find(Boolean) || '';
+  if (!firstLine) return '';
+  return firstLine.length > maxLen ? `${firstLine.slice(0, maxLen - 1)}…` : firstLine;
+}
+
+function openTaskModalFromMessage(msg) {
+  if (!msg) return;
+  const senderSession = state.sessions.find((s) => s.conversationId === msg.senderId);
+  openTaskModal({
+    channel: msg.channel || '',
+    title: summarizeMessageTitle(msg.body, 72) || `处理消息 #${msg.seq}`,
+    description: `${msg.body || ''}\n\n（来源：消息 #${msg.seq} · @${msg.senderAlias || msg.senderId}）`.trim(),
+    priority: msg.priority === 'urgent' ? 'urgent' : 'normal',
+    assigneeId: senderSession ? senderSession.conversationId : '',
+  });
+}
+
+function openTopicModalFromMessage(msg) {
+  if (!msg) return;
+  const memberIds = [];
+  if (msg.senderId && msg.senderId !== 'human-ui' && state.sessions.some((s) => s.conversationId === msg.senderId)) {
+    memberIds.push(msg.senderId);
+  }
+  if (msg.toSession) {
+    const targetSess = state.sessions.find(
+      (s) => s.conversationId === msg.toSession || (s.alias && s.alias.toLowerCase() === msg.toSession.toLowerCase())
+    );
+    if (targetSess && !memberIds.includes(targetSess.conversationId)) {
+      memberIds.push(targetSess.conversationId);
+    }
+  }
+  openTopicModal({
+    channel: msg.channel || '',
+    title: summarizeMessageTitle(msg.body, 60) || `讨论消息 #${msg.seq}`,
+    initialMessage: msg.body || '',
+    memberIds,
+  });
+}
+
+function openTopicModal(prefill = null) {
+  const cfg = (prefill && typeof prefill === 'object' && !(prefill instanceof Event)) ? prefill : {};
+  const defaultCh = populateChannelSelect(els.selectTopicChannel, cfg.channel || '');
+
+  els.inputTopicTitle.value = typeof cfg.title === 'string' ? cfg.title : '';
+  els.inputTopicInitial.value = typeof cfg.initialMessage === 'string' ? cfg.initialMessage : '';
+  const initialMembers = new Set(Array.isArray(cfg.memberIds) ? cfg.memberIds : []);
+  renderMemberCheckboxes(els.topicModalMembers, initialMembers, { channelForTag: defaultCh });
   els.topicModal.hidden = false;
   els.inputTopicTitle.focus();
 }
@@ -3122,25 +4080,9 @@ async function submitTopicModal() {
   }
 }
 
-function openTaskModal() {
-  const chNames = Array.from(new Set([
-    ...state.channels.map((c) => c.name),
-    state.selectedChannel !== '__all__' ? state.selectedChannel : '',
-    state.composerChannel || 'global',
-  ].filter(Boolean)));
-
-  const chFrag = document.createDocumentFragment();
-  for (const name of chNames) {
-    const opt = document.createElement('option');
-    opt.value = name;
-    opt.textContent = getChannelLabel(name);
-    chFrag.appendChild(opt);
-  }
-  els.selectTaskChannel.replaceChildren(chFrag);
-  const defaultCh = state.selectedChannel !== '__all__'
-    ? state.selectedChannel
-    : (chNames.includes(state.composerChannel) ? state.composerChannel : chNames[0]);
-  els.selectTaskChannel.value = defaultCh || 'global';
+function openTaskModal(prefill = null) {
+  const cfg = (prefill && typeof prefill === 'object' && !(prefill instanceof Event)) ? prefill : {};
+  populateChannelSelect(els.selectTaskChannel, cfg.channel || '');
 
   const assigneeFrag = document.createDocumentFragment();
   const noneOpt = document.createElement('option');
@@ -3154,11 +4096,11 @@ function openTaskModal() {
     assigneeFrag.appendChild(opt);
   }
   els.selectTaskAssignee.replaceChildren(assigneeFrag);
-  els.selectTaskAssignee.value = '';
+  els.selectTaskAssignee.value = typeof cfg.assigneeId === 'string' ? cfg.assigneeId : '';
 
-  els.inputTaskTitle.value = '';
-  els.inputTaskDesc.value = '';
-  els.selectTaskPriority.value = 'normal';
+  els.inputTaskTitle.value = typeof cfg.title === 'string' ? cfg.title : '';
+  els.inputTaskDesc.value = typeof cfg.description === 'string' ? cfg.description : '';
+  els.selectTaskPriority.value = cfg.priority === 'urgent' ? 'urgent' : 'normal';
   els.taskModal.hidden = false;
   els.inputTaskTitle.focus();
 }
@@ -3202,6 +4144,10 @@ async function submitTaskModal() {
     const structured = res?.structuredContent;
     closeTaskModal(true);
     state.selectedTopicId = null;
+    if (state.selectedChannel !== '__all__' && state.selectedChannel !== channel) {
+      state.selectedChannel = channel;
+      state.unreadByChannel.set(channel, 0);
+    }
     state.channelSubView = 'tasks';
     if (structured?.snapshot) {
       applySnapshot(structured.snapshot);
@@ -3598,6 +4544,68 @@ function wireEvents() {
     refreshSnapshot({ full: true, manual: true });
   });
 
+  els.btnOpenPlaybooks.addEventListener('click', () => {
+    openPlaybookModal();
+  });
+
+  els.btnOpenGuide.addEventListener('click', () => {
+    if (!isOnboardingVisible()) {
+      state.onboardingForcedOpen = true;
+      renderOnboardingCard();
+      els.onboardingCard.scrollIntoView({ block: 'nearest' });
+    } else if (state.uiPrefs?.onboardingDismissed) {
+      state.onboardingForcedOpen = false;
+      renderOnboardingCard();
+    } else {
+      els.onboardingCard.scrollIntoView({ block: 'nearest' });
+    }
+  });
+
+  els.btnDismissOnboarding.addEventListener('click', () => {
+    setUiPref('onboardingDismissed', true);
+    showToast('已收起向导（点击右上角「🧭 怎么用」可随时重开）', 'info');
+  });
+
+  els.btnOnboardingRename.addEventListener('click', () => {
+    const target = state.sessions.find((s) => (s.alias || '').startsWith('sess-')) || state.sessions[0];
+    if (!target) {
+      showToast('当前暂无活跃会话，启动任意 Antigravity 对话后即可设角色', 'warning');
+      return;
+    }
+    startRename(target);
+  });
+
+  els.btnOnboardingWakeup.addEventListener('click', () => {
+    const idleTarget = state.sessions.find((s) => s.runState === 'idle') || null;
+    openWakeupModal(idleTarget);
+  });
+
+  els.btnOnboardingWatchCurrent.addEventListener('click', () => {
+    sendWatchPromptToCurrent(els.btnOnboardingWatchCurrent);
+  });
+
+  els.btnOnboardingPlaybook.addEventListener('click', () => {
+    openPlaybookModal();
+  });
+
+  els.btnToggleCheatsheet.addEventListener('click', () => {
+    state.cheatsheetExpanded = !state.cheatsheetExpanded;
+    renderOnboardingCard();
+  });
+
+  els.onboardingCheatsheetBody.addEventListener('click', async (e) => {
+    const btn = e.target.closest('.cheat-cmd-btn[data-cheat-cmd]');
+    if (!btn) return;
+    const cmd = btn.dataset.cheatCmd || '';
+    if (!cmd) return;
+    const copied = await copyTextBestEffort(cmd);
+    if (copied) {
+      showToast('已复制对话口令，可直接粘贴发送给目标会话', 'success');
+    } else {
+      openCopyFallbackModal('复制常用对话口令', cmd);
+    }
+  });
+
   els.channelTabs.addEventListener('click', (e) => {
     const tab = e.target.closest('.channel-tab');
     if (!tab || !tab.dataset.channel) return;
@@ -3627,8 +4635,16 @@ function wireEvents() {
     openMembersModal({ mode: 'channel', channel: state.selectedChannel });
   });
 
-  els.btnNewTopic.addEventListener('click', openTopicModal);
-  els.btnNewTask.addEventListener('click', openTaskModal);
+  els.btnNewTopic.addEventListener('click', () => openTopicModal());
+  els.btnNewTask.addEventListener('click', () => openTaskModal());
+  els.btnNewLock.addEventListener('click', () => openLockModal());
+  els.tasksEmptyBanner.addEventListener('click', (e) => {
+    if (e.target.closest('.btn-empty-new-task')) {
+      openTaskModal();
+    } else if (e.target.closest('.btn-empty-playbook')) {
+      openPlaybookModal();
+    }
+  });
 
   els.taskStatusFilterGroup.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-task-status-filter]');
@@ -3740,6 +4756,11 @@ function wireEvents() {
     clearSearch({ focus: true, refresh: true });
   });
 
+  els.btnHideBlankIdle.addEventListener('click', () => {
+    const next = !Boolean(state.uiPrefs?.hideBlankIdleSessions);
+    setUiPref('hideBlankIdleSessions', next);
+  });
+
   els.btnOnlineOnly.addEventListener('click', () => {
     state.onlineOnly = !state.onlineOnly;
     renderAll();
@@ -3759,6 +4780,17 @@ function wireEvents() {
     if (!btn || !btn.dataset.kindFilter) return;
     state.kindFilter = btn.dataset.kindFilter;
     renderTimeline();
+  });
+
+  els.btnFoldEdits.addEventListener('click', () => {
+    const current = state.uiPrefs?.collapseFileEdits !== false;
+    setUiPref('collapseFileEdits', !current);
+  });
+
+  els.composerQuickChips.addEventListener('click', (e) => {
+    const btn = e.target.closest('.quick-chip-btn[data-quick-chip]');
+    if (!btn) return;
+    applyQuickChip(btn.dataset.quickChip);
   });
 
   els.composerChannel.addEventListener('change', (e) => {
@@ -3894,6 +4926,56 @@ function wireEvents() {
     if (e.target === els.membersModal) closeMembersModal();
   });
 
+  els.btnCloseWakeupModal.addEventListener('click', closeWakeupModal);
+  els.btnDoneWakeupModal.addEventListener('click', closeWakeupModal);
+  els.wakeupModal.addEventListener('click', (e) => {
+    if (e.target === els.wakeupModal) closeWakeupModal();
+  });
+  els.btnCopyWakeupCmd.addEventListener('click', copyWatchCommand);
+  els.btnWakeupSendCurrent.addEventListener('click', () => {
+    sendWatchPromptToCurrent(els.btnWakeupSendCurrent);
+  });
+  els.btnWakeupSpawnNew.addEventListener('click', () => {
+    spawnNewCollaborativeSession('', els.btnWakeupSpawnNew);
+  });
+
+  els.playbookScenarios.addEventListener('click', (e) => {
+    const card = e.target.closest('.playbook-card[data-playbook-id]');
+    if (!card) return;
+    setSelectedPlaybook(card.dataset.playbookId);
+  });
+  els.selectPlaybookChannel.addEventListener('change', () => {
+    const checked = new Set(getCheckedMemberIds(els.playbookModalMembers));
+    renderMemberCheckboxes(els.playbookModalMembers, checked, {
+      channelForTag: els.selectPlaybookChannel.value || null,
+    });
+  });
+  els.btnSubmitPlaybook.addEventListener('click', submitPlaybookModal);
+  els.btnCancelPlaybook.addEventListener('click', () => closePlaybookModal());
+  els.btnClosePlaybookModal.addEventListener('click', () => closePlaybookModal());
+  els.playbookModal.addEventListener('click', (e) => {
+    if (e.target === els.playbookModal) closePlaybookModal();
+  });
+  els.inputPlaybookGoal.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      submitPlaybookModal();
+    }
+  });
+
+  els.btnSubmitLock.addEventListener('click', submitLockModal);
+  els.btnCancelLock.addEventListener('click', () => closeLockModal());
+  els.btnCloseLockModal.addEventListener('click', () => closeLockModal());
+  els.lockModal.addEventListener('click', (e) => {
+    if (e.target === els.lockModal) closeLockModal();
+  });
+  els.inputLockPaths.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      submitLockModal();
+    }
+  });
+
   document.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
@@ -3915,7 +4997,10 @@ function wireEvents() {
     }
 
     if (e.key !== 'Escape') return;
-    if (!els.channelModal.hidden) closeChannelModal();
+    if (!els.lockModal.hidden) closeLockModal();
+    else if (!els.playbookModal.hidden) closePlaybookModal();
+    else if (!els.wakeupModal.hidden) closeWakeupModal();
+    else if (!els.channelModal.hidden) closeChannelModal();
     else if (!els.topicModal.hidden) closeTopicModal();
     else if (!els.taskModal.hidden) closeTaskModal();
     else if (!els.membersModal.hidden) closeMembersModal();
@@ -3940,7 +5025,7 @@ function wireEvents() {
   });
 }
 
-const app = new App({ name: '多会话同步控制台', version: '1.0.1' }, {});
+const app = new App({ name: '多会话同步控制台', version: '2.0.0' }, {});
 
 // Register all SDK handlers BEFORE connect() so no host notification is missed.
 app.ontoolinput = (params) => {

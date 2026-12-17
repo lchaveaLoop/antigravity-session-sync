@@ -152,6 +152,7 @@ function handlePreInvocation(payload, context) {
   const store = openStore();
   try {
     store.setMeta('last_hook_db_path', store.dbPath);
+    const isCompact = lastUserInput.trim().toLowerCase().startsWith('/compact');
     const session = store.upsertSession({
       conversationId,
       workspace,
@@ -160,7 +161,7 @@ function handlePreInvocation(payload, context) {
       lastUserInput,
       resetStopCount: invocationNum === 0,
       autoSubscribeDefault: true,
-      runState: 'running',
+      runState: isCompact ? null : 'running',
     });
     const { messages, remainingCount } = store.pullUnread({
       conversationId,
