@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.1] - 2026-12-17
+
+### Security & Reliability
+
+- **Cross-Workspace & Unbound-Session File Lock Enforcement (`lib/store.mjs`)**:
+  - Updated `checkFileLocks()` and `acquireFileLocks()` with `resolveAbsoluteLockTarget()` and `lockRowMatchesTarget()` so edits made from unbound sessions (`workspace: ""`) or nested subdirectories using relative/absolute paths cannot bypass peer exclusive locks in a parent or sibling workspace.
+  - Added regression assertions covering unbound-to-workspace, nested-subdir-to-root, and reverse lock enforcement in `test/integration.test.mjs`.
+
+### Fixed
+
+- **Cross-Platform CI Parity (`test/integration.test.mjs`, `.github/workflows/ci.yml`)**:
+  - Guarded case-insensitive workspace equivalence checks with `process.platform === 'win32'` so case-sensitive Linux/POSIX filesystems pass accurately alongside Windows and macOS.
+  - Enabled top-level workflow `concurrency` cancellation and parallelized `e2e` with the cross-platform `test` matrix.
+
 ## [1.0.0] - 2026-12-17
 
 ### Added

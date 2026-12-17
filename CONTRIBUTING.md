@@ -12,7 +12,7 @@ Thank you for contributing to **Session Sync**! This repository builds a zero-ru
 
 ```text
 agy-multiSession/
-├── plugin.json                 # Antigravity plugin manifest (version 1.0.0)
+├── plugin.json                 # Antigravity plugin manifest (version 1.0.1)
 ├── mcp_config.json             # MCP server declaration (10 eager sync_* tools)
 ├── hooks.json                  # 5 lifecycle hook matchers & commands
 ├── package.json                # Dev-only build/test/install scripts (NOT shipped)

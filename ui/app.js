@@ -3940,7 +3940,7 @@ function wireEvents() {
   });
 }
 
-const app = new App({ name: '多会话同步控制台', version: '1.0.0' }, {});
+const app = new App({ name: '多会话同步控制台', version: '1.0.1' }, {});
 
 // Register all SDK handlers BEFORE connect() so no host notification is missed.
 app.ontoolinput = (params) => {

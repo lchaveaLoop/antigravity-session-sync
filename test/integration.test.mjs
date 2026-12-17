@@ -2681,6 +2681,73 @@ describe('v1.0.0 collaboration upgrade suite (migration, FTS5, locks, hooks, ack
     );
     assert.deepStrictEqual(allowOwner.json, { decision: 'allow' });
 
+    // 3b. Cross-workspace / unbound & nested-subdir PreToolUse enforcement (zero bypass)
+    const unboundPeer = 'conv-hlock-unbound';
+    const nestedPeer = 'conv-hlock-nested';
+    const denyUnbound = await runHook(
+      'PreToolUse',
+      {
+        conversationId: unboundPeer,
+        workspacePaths: [],
+        cwd: '',
+        toolCall: { name: 'edit_file', args: { Path: path.join(ws, 'src', 'app.mjs') } },
+      },
+      dataDir
+    );
+    assert.equal(denyUnbound.json.decision, 'deny');
+    assert.ok(denyUnbound.json.reason.includes('[SessionSync 文件锁拦截]'));
+
+    const subSrcDir = path.join(ws, 'src');
+    const denyNested = await runHook(
+      'PreToolUse',
+      {
+        conversationId: nestedPeer,
+        workspacePaths: [subSrcDir],
+        cwd: subSrcDir,
+        toolCall: { name: 'edit_file', args: { Path: 'app.mjs' } },
+      },
+      dataDir
+    );
+    assert.equal(denyNested.json.decision, 'deny');
+    assert.ok(denyNested.json.reason.includes('[SessionSync 文件锁拦截]'));
+
+    // Reverse direction: unbound session locks absolute path, workspace peer blocked by hook + acquire
+    const reverseStore = openStore(dataDir);
+    try {
+      const unboundAbs = path.join(ws, 'src', 'unbound-locked.mjs');
+      const acqUnbound = reverseStore.acquireFileLocks({
+        conversationId: unboundPeer,
+        paths: [unboundAbs],
+        mode: 'exclusive',
+        reason: 'unbound owner lock',
+      });
+      assert.equal(acqUnbound.ok, true);
+
+      const wsAcqConflict = reverseStore.acquireFileLocks({
+        conversationId: sessB,
+        workspace: ws,
+        paths: ['src/unbound-locked.mjs'],
+        mode: 'exclusive',
+      });
+      assert.equal(wsAcqConflict.ok, false);
+      assert.equal(wsAcqConflict.conflicts.length, 1);
+    } finally {
+      reverseStore.close();
+    }
+
+    const denyReverse = await runHook(
+      'PreToolUse',
+      {
+        conversationId: sessB,
+        workspacePaths: [ws],
+        cwd: ws,
+        toolCall: { name: 'edit_file', args: { Path: 'src/unbound-locked.mjs' } },
+      },
+      dataDir
+    );
+    assert.equal(denyReverse.json.decision, 'deny');
+    assert.ok(denyReverse.json.reason.includes('[SessionSync 文件锁拦截]'));
+
     // 4. Peer B edit_file on advisory-locked src/warn.mjs -> allow + throttled advisory conflict alert
     const allowAdv1 = await runHook(
       'PreToolUse',

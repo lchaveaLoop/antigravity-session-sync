@@ -409,14 +409,14 @@ describe('MCP App protocol, resources, and UI tools suite', () => {
     const client = new McpStdioClient(dataDir, 'ndjson');
     try {
       const init = await client.initialize();
-      assert.equal(init.serverInfo?.version, '1.0.0');
+      assert.equal(init.serverInfo?.version, '1.0.1');
       assert.ok(init.capabilities && typeof init.capabilities.tools === 'object', 'capabilities.tools must be advertised');
       assert.ok(init.capabilities && typeof init.capabilities.resources === 'object', 'capabilities.resources must be advertised');
 
       const pluginJson = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'plugin.json'), 'utf8'));
       const pkgJson = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'package.json'), 'utf8'));
-      assert.equal(pluginJson.version, '1.0.0');
-      assert.equal(pkgJson.version, '1.0.0');
+      assert.equal(pluginJson.version, '1.0.1');
+      assert.equal(pkgJson.version, '1.0.1');
 
       const mcpConfig = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'mcp_config.json'), 'utf8'));
       const eagerTools = mcpConfig?.mcpServers?.bus?.tools || {};
