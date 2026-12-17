@@ -1,0 +1,38 @@
+{
+  "name": "agy-multisession",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "Antigravity local multi-session message synchronization plugin (session-sync)",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/lchaveaLoop/antigravity-session-sync.git"
+  },
+  "homepage": "https://github.com/lchaveaLoop/antigravity-session-sync#readme",
+  "bugs": {
+    "url": "https://github.com/lchaveaLoop/antigravity-session-sync/issues"
+  },
+  "keywords": [
+    "antigravity",
+    "mcp",
+    "mcp-apps",
+    "multi-agent",
+    "session-sync",
+    "sqlite",
+    "file-locks",
+    "fts5",
+    "kanban"
+  ],
+  "scripts": {
+    "test": "node --no-warnings --test test/integration.test.mjs test/ui-protocol.test.mjs test/ui-e2e.test.mjs",
+    "build:ui": "node --no-warnings scripts/build-ui.mjs",
+    "install:plugin": "node --no-warnings scripts/install.mjs",
+    "install:dry-run": "node --no-warnings scripts/install.mjs --dry-run",
+    "status": "node --no-warnings scripts/cli.mjs status"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/ext-apps": "^2.2.0",
+    "esbuild": "^0.28.2"
+  }
+}

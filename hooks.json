@@ -1,0 +1,49 @@
+{
+  "session-sync": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node --no-warnings ./scripts/hook.mjs SessionStart",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node --no-warnings ./scripts/hook.mjs PreInvocation",
+        "timeout": 5
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "^(edit_file|write_file|apply_edits|mcp_agy-fast_fast_apply_edits|call_mcp_tool|mcp_tool|(.*[_:/. -])?sync_(join|leave|publish|read|sessions|topic|lock|ack|search|task))$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node --no-warnings ./scripts/hook.mjs PreToolUse",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "^(edit_file|write_file|apply_edits|mcp_agy-fast_fast_apply_edits)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node --no-warnings ./scripts/hook.mjs PostToolUse",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node --no-warnings ./scripts/hook.mjs Stop",
+        "timeout": 5
+      }
+    ]
+  }
+}

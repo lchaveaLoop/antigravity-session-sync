@@ -1,0 +1,406 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>多会话同步控制台</title>
+  <!-- __INLINE_STYLES__ -->
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <header class="topbar">
+      <div class="topbar-main">
+        <div class="brand-group">
+          <h1 class="app-title">多会话同步控制台</h1>
+          <span id="surface-mode-badge" class="surface-badge">全局总览</span>
+          <span id="live-pill" class="live-pill is-live" aria-live="polite">
+            <span class="live-dot" aria-hidden="true"></span>
+            <span id="live-pill-text">实时 · 2秒</span>
+          </span>
+          <span id="summary-badge" class="summary-badge">连接中…</span>
+        </div>
+        <div class="toolbar-actions">
+          <button id="btn-auto-refresh" type="button" class="btn btn-ghost is-active" aria-pressed="true" title="切换 2 秒自动轮询">
+            自动刷新
+          </button>
+          <button id="btn-refresh" type="button" class="btn btn-ghost" title="立即执行完整同步">
+            刷新
+          </button>
+        </div>
+      </div>
+
+      <div class="topbar-filters">
+        <div id="channel-tabs" class="channel-tabs" role="tablist" aria-label="频道筛选">
+          <button type="button" class="channel-tab is-active" data-channel="__all__" role="tab" aria-selected="true">
+            全部频道
+          </button>
+        </div>
+        <button id="btn-new-channel" type="button" class="btn btn-xs btn-ghost new-channel-btn" title="创建自定义协同群聊">
+          + 新建群聊
+        </button>
+        <div class="search-box">
+          <input
+            id="search-input"
+            type="search"
+            class="search-input"
+            placeholder="搜索消息、别名或文件… (Ctrl+K)"
+            autocomplete="off"
+            aria-label="搜索消息、别名或文件"
+          >
+          <button id="btn-clear-search" type="button" class="search-clear" hidden aria-label="清除搜索" title="清除搜索">
+            ×
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <div id="status-banner" class="status-banner" hidden role="status"></div>
+
+    <main class="workspace">
+      <aside class="sessions-panel" aria-label="活跃会话">
+        <div class="panel-header">
+          <div class="panel-title-wrap">
+            <h2 class="panel-title">活跃会话</h2>
+            <span id="sessions-count" class="count-pill">0</span>
+          </div>
+          <div class="panel-header-actions">
+            <button id="btn-online-only" type="button" class="btn btn-xs btn-ghost" aria-pressed="false" title="仅显示在线会话">
+              仅在线
+            </button>
+            <button id="btn-toggle-sessions" type="button" class="btn btn-xs btn-ghost mobile-only" aria-expanded="false">
+              展开详情
+            </button>
+          </div>
+        </div>
+        <div id="sessions-list" class="sessions-list"></div>
+        <div id="session-detail-drawer" class="session-detail-drawer" hidden></div>
+      </aside>
+
+      <section class="timeline-panel" aria-label="消息总线">
+        <div class="panel-header timeline-header">
+          <div class="panel-title-wrap">
+            <h2 class="panel-title">消息总线</h2>
+            <span id="messages-count" class="count-pill">0</span>
+            <div id="session-filter-chip" class="session-filter-chip" hidden>
+              <span id="session-filter-text" class="session-filter-text"></span>
+              <button id="btn-clear-session-filter" type="button" class="session-filter-close" aria-label="显示全部会话消息" title="清除会话筛选（显示全部）">
+                显示全部 ×
+              </button>
+            </div>
+          </div>
+          <div class="timeline-header-tools">
+            <div id="kind-filter-group" class="kind-filter-group" role="group" aria-label="消息类型筛选">
+              <button type="button" class="kind-pill is-active" data-kind-filter="all" aria-pressed="true">全部</button>
+              <button type="button" class="kind-pill" data-kind-filter="collab" aria-pressed="false">协作</button>
+              <button type="button" class="kind-pill" data-kind-filter="file_edit" aria-pressed="false">文件</button>
+              <button type="button" class="kind-pill" data-kind-filter="urgent" aria-pressed="false">紧急</button>
+            </div>
+            <span id="timeline-meta" class="panel-meta"></span>
+          </div>
+        </div>
+        <div id="channel-context-bar" class="channel-context-bar">
+          <div class="channel-subtabs" role="tablist" aria-label="频道子视图">
+            <button id="tab-view-messages" type="button" class="subtab-btn is-active" data-channel-view="messages" role="tab" aria-selected="true">
+              频道消息
+            </button>
+            <button id="tab-view-topics" type="button" class="subtab-btn" data-channel-view="topics" role="tab" aria-selected="false" hidden>
+              话题 <span id="topics-tab-count" class="count-pill">0</span>
+            </button>
+            <button id="tab-view-tasks" type="button" class="subtab-btn" data-channel-view="tasks" role="tab" aria-selected="false">
+              任务看板 <span id="tasks-tab-count" class="count-pill">0</span>
+            </button>
+            <button id="tab-view-locks" type="button" class="subtab-btn" data-channel-view="locks" role="tab" aria-selected="false">
+              文件锁 <span id="locks-tab-count" class="count-pill">0</span>
+            </button>
+          </div>
+          <span id="channel-desc-text" class="channel-desc-text" hidden></span>
+          <div class="channel-context-actions">
+            <button id="btn-manage-channel-members" type="button" class="btn btn-xs btn-ghost" title="管理当前频道成员" hidden>
+              成员 (0)
+            </button>
+            <button id="btn-new-topic" type="button" class="btn btn-xs btn-primary" title="在当前频道发起新话题" hidden>
+              + 发起话题
+            </button>
+            <button id="btn-new-task" type="button" class="btn btn-xs btn-primary" title="新建协同任务">
+              + 新建任务
+            </button>
+          </div>
+        </div>
+        <div id="topic-thread-header" class="topic-thread-header" hidden>
+          <div class="topic-thread-main">
+            <button id="btn-back-to-topics" type="button" class="btn btn-xs btn-ghost" title="返回频道话题列表">
+              ← 返回话题
+            </button>
+            <span class="topic-thread-icon" aria-hidden="true">💬</span>
+            <h3 id="topic-thread-title" class="topic-thread-title"></h3>
+            <span id="topic-thread-status" class="topic-status-badge is-open">进行中</span>
+          </div>
+          <div class="topic-thread-sub">
+            <div id="topic-thread-members" class="topic-thread-members"></div>
+            <div class="topic-thread-actions">
+              <button id="btn-manage-topic-members" type="button" class="btn btn-xs btn-ghost" title="管理话题成员">
+                成员 (0)
+              </button>
+              <button id="btn-resolve-topic" type="button" class="btn btn-xs btn-primary" title="标记话题为已解决">
+                标记已解决
+              </button>
+              <button id="btn-reopen-topic" type="button" class="btn btn-xs btn-ghost" hidden title="重新打开此话题">
+                重新打开
+              </button>
+              <button id="btn-archive-topic" type="button" class="btn btn-xs btn-ghost" title="归档此话题">
+                归档
+              </button>
+            </div>
+          </div>
+        </div>
+        <div id="topic-resolution-banner" class="topic-resolution-banner" hidden role="note"></div>
+        <div id="topic-resolve-bar" class="topic-resolve-bar" hidden>
+          <input
+            id="input-topic-resolution"
+            type="text"
+            class="topic-resolve-input"
+            maxlength="500"
+            placeholder="输入话题解决结论（可选）..."
+            aria-label="话题解决结论"
+          >
+          <label class="topic-resolve-check">
+            <input id="chk-announce-channel" type="checkbox" checked>
+            <span>同步结论到群频道</span>
+          </label>
+          <div class="topic-resolve-btns">
+            <button id="btn-confirm-resolve" type="button" class="btn btn-xs btn-primary">确认解决</button>
+            <button id="btn-cancel-resolve" type="button" class="btn btn-xs btn-ghost">取消</button>
+          </div>
+        </div>
+        <div id="search-result-banner" class="search-result-banner" hidden role="status">
+          <span id="search-result-text" class="search-result-text"></span>
+          <button id="btn-clear-search-banner" type="button" class="btn btn-xs btn-ghost">退出检索</button>
+        </div>
+        <div id="topics-view" class="topics-view" hidden>
+          <div class="topics-toolbar">
+            <div id="topic-status-filter-group" class="kind-filter-group" role="group" aria-label="话题状态筛选">
+              <button type="button" class="kind-pill is-active" data-topic-status-filter="open" aria-pressed="true">进行中</button>
+              <button type="button" class="kind-pill" data-topic-status-filter="resolved" aria-pressed="false">已解决</button>
+              <button type="button" class="kind-pill" data-topic-status-filter="archived" aria-pressed="false">已归档</button>
+              <button type="button" class="kind-pill" data-topic-status-filter="all" aria-pressed="false">全部</button>
+            </div>
+          </div>
+          <div id="topics-list" class="topics-list"></div>
+        </div>
+        <div id="tasks-view" class="tasks-view" hidden>
+          <div class="tasks-toolbar">
+            <div id="task-status-filter-group" class="kind-filter-group tasks-status-filter" role="group" aria-label="任务状态筛选">
+              <button type="button" class="kind-pill is-active" data-task-status-filter="all" aria-pressed="true">全部</button>
+              <button type="button" class="kind-pill" data-task-status-filter="todo" aria-pressed="false">待办</button>
+              <button type="button" class="kind-pill" data-task-status-filter="in_progress" aria-pressed="false">进行中</button>
+              <button type="button" class="kind-pill" data-task-status-filter="blocked" aria-pressed="false">已阻塞</button>
+              <button type="button" class="kind-pill" data-task-status-filter="done" aria-pressed="false">已完成</button>
+            </div>
+          </div>
+          <div id="tasks-list" class="tasks-list"></div>
+        </div>
+        <div id="locks-view" class="locks-view" hidden>
+          <div id="locks-list" class="locks-list"></div>
+        </div>
+        <div id="timeline-scroll" class="timeline-scroll">
+          <div id="timeline-list" class="timeline-list"></div>
+        </div>
+        <div id="toast-container" class="toast-container" aria-live="polite"></div>
+      </section>
+    </main>
+
+    <footer class="composer" aria-label="人工调度消息发送栏">
+      <div id="composer-topic-bar" class="composer-topic-bar" hidden>
+        <span id="composer-topic-label" class="composer-topic-label"></span>
+        <button id="btn-exit-topic-composer" type="button" class="btn btn-xs btn-ghost" title="退出话题发送，返回频道消息">
+          退出话题
+        </button>
+      </div>
+      <div class="composer-controls">
+        <div class="composer-selects">
+          <label class="control-group" title="目标频道">
+            <span class="control-label">频道</span>
+            <select id="composer-channel" class="select-control" aria-label="发送频道"></select>
+          </label>
+          <label class="control-group" title="定向目标会话">
+            <span class="control-label">@目标会话</span>
+            <select id="composer-target" class="select-control" aria-label="目标会话">
+              <option value="">频道广播（所有人）</option>
+            </select>
+          </label>
+          <button id="composer-priority" type="button" class="btn btn-xs btn-priority" aria-pressed="false" title="切换消息优先级（普通 / 紧急）">
+            普通
+          </button>
+          <button id="composer-require-ack" type="button" class="btn btn-xs btn-require-ack" aria-pressed="false" title="要求接收方确认与完成回执">
+            需确认
+          </button>
+        </div>
+
+        <div class="composer-tools">
+          <button id="composer-copy" type="button" class="btn btn-xs btn-ghost" title="导出当前视图为 Markdown">
+            复制 Markdown
+          </button>
+          <div id="clear-channel-wrap" class="clear-channel-wrap">
+            <button id="composer-clear" type="button" class="btn btn-xs btn-ghost-danger" title="清空当前频道消息（保留会话订阅）">
+              清空频道
+            </button>
+            <div id="clear-confirm-box" class="clear-confirm-box" hidden>
+              <span id="clear-confirm-label" class="clear-confirm-label"></span>
+              <button id="btn-confirm-clear" type="button" class="btn btn-xs btn-danger">确认清空</button>
+              <button id="btn-cancel-clear" type="button" class="btn btn-xs btn-ghost">取消</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div id="composer-delivery-hint" class="composer-delivery-hint" hidden>
+        <span id="composer-delivery-hint-text" class="composer-delivery-hint-text"></span>
+        <button id="btn-copy-watch-cmd" type="button" class="btn btn-xs btn-ghost" hidden>复制值守口令</button>
+      </div>
+
+      <div class="composer-input-row">
+        <textarea
+          id="composer-input"
+          class="composer-textarea"
+          rows="2"
+          placeholder="以人工调度身份发送消息...（Ctrl+Enter 发送）"
+          aria-label="人工调度消息内容"
+        ></textarea>
+        <button id="composer-send" type="button" class="btn btn-primary composer-send-btn">
+          发送
+        </button>
+      </div>
+    </footer>
+
+    <div id="markdown-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="markdown-modal-title">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h3 id="markdown-modal-title" class="modal-title">导出 Markdown 内容</h3>
+          <button id="btn-close-modal" type="button" class="btn btn-xs btn-ghost">关闭</button>
+        </div>
+        <p id="markdown-modal-hint" class="modal-hint">当前沙盒环境限制直接写入剪贴板，请按 Ctrl+C 手动复制以下内容：</p>
+        <textarea id="markdown-modal-text" class="modal-textarea" readonly rows="10"></textarea>
+        <div class="modal-actions">
+          <button id="btn-select-modal" type="button" class="btn btn-xs btn-primary">全选文本</button>
+          <button id="btn-done-modal" type="button" class="btn btn-xs btn-ghost">完成</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="channel-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="channel-modal-title">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h3 id="channel-modal-title" class="modal-title">新建协同群聊</h3>
+          <button id="btn-close-channel-modal" type="button" class="btn btn-xs btn-ghost">关闭</button>
+        </div>
+        <div class="modal-field">
+          <label class="modal-label" for="input-channel-name">群聊名称</label>
+          <input id="input-channel-name" type="text" class="modal-input" maxlength="64" placeholder="例如：SCPI 联调群 / api-sync" autocomplete="off">
+        </div>
+        <div class="modal-field">
+          <label class="modal-label" for="input-channel-desc">群聊简介（可选）</label>
+          <input id="input-channel-desc" type="text" class="modal-input" maxlength="200" placeholder="说明该群聊的协作目标或边界" autocomplete="off">
+        </div>
+        <div class="modal-field">
+          <span class="modal-label">初始群成员（可选）</span>
+          <div id="channel-modal-members" class="modal-members-list"></div>
+        </div>
+        <div class="modal-actions">
+          <button id="btn-cancel-channel" type="button" class="btn btn-xs btn-ghost">取消</button>
+          <button id="btn-submit-channel" type="button" class="btn btn-xs btn-primary">创建群聊</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="topic-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="topic-modal-title">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h3 id="topic-modal-title" class="modal-title">发起协作话题</h3>
+          <button id="btn-close-topic-modal" type="button" class="btn btn-xs btn-ghost">关闭</button>
+        </div>
+        <div class="modal-field">
+          <label class="modal-label" for="select-topic-channel">所属频道</label>
+          <select id="select-topic-channel" class="modal-input"></select>
+        </div>
+        <div class="modal-field">
+          <label class="modal-label" for="input-topic-title">话题标题</label>
+          <input id="input-topic-title" type="text" class="modal-input" maxlength="80" placeholder="例如：私有接口字段对齐" autocomplete="off">
+        </div>
+        <div class="modal-field">
+          <label class="modal-label" for="input-topic-initial">首条任务说明（可选）</label>
+          <textarea id="input-topic-initial" class="modal-textarea modal-textarea-input" rows="3" placeholder="输入背景、契约要求或首条讨论消息..."></textarea>
+        </div>
+        <div class="modal-field">
+          <span class="modal-label">参与成员（仅成员会收到该话题推送）</span>
+          <div id="topic-modal-members" class="modal-members-list"></div>
+        </div>
+        <div class="modal-actions">
+          <button id="btn-cancel-topic" type="button" class="btn btn-xs btn-ghost">取消</button>
+          <button id="btn-submit-topic" type="button" class="btn btn-xs btn-primary">发起话题</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="task-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="task-modal-title">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h3 id="task-modal-title" class="modal-title">新建协同任务</h3>
+          <button id="btn-close-task-modal" type="button" class="btn btn-xs btn-ghost">关闭</button>
+        </div>
+        <div class="modal-field">
+          <label class="modal-label" for="input-task-title">任务标题</label>
+          <input id="input-task-title" type="text" class="modal-input" maxlength="120" placeholder="例如：完成 OAuth2 登录接口联调" autocomplete="off">
+        </div>
+        <div class="modal-field">
+          <label class="modal-label" for="input-task-desc">任务描述（可选）</label>
+          <textarea id="input-task-desc" class="modal-textarea modal-textarea-input" rows="3" placeholder="输入验收标准、接口边界或注意事项..."></textarea>
+        </div>
+        <div class="modal-field-row">
+          <div class="modal-field">
+            <label class="modal-label" for="select-task-channel">所属频道</label>
+            <select id="select-task-channel" class="modal-input"></select>
+          </div>
+          <div class="modal-field">
+            <label class="modal-label" for="select-task-priority">优先级</label>
+            <select id="select-task-priority" class="modal-input">
+              <option value="normal">普通</option>
+              <option value="urgent">紧急</option>
+            </select>
+          </div>
+        </div>
+        <div class="modal-field">
+          <label class="modal-label" for="select-task-assignee">指派会话（可选）</label>
+          <select id="select-task-assignee" class="modal-input">
+            <option value="">待认领（不指定）</option>
+          </select>
+        </div>
+        <div class="modal-actions">
+          <button id="btn-cancel-task" type="button" class="btn btn-xs btn-ghost">取消</button>
+          <button id="btn-submit-task" type="button" class="btn btn-xs btn-primary">创建任务</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="members-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="members-modal-title">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h3 id="members-modal-title" class="modal-title">管理成员</h3>
+          <button id="btn-close-members-modal" type="button" class="btn btn-xs btn-ghost">关闭</button>
+        </div>
+        <p id="members-modal-hint" class="modal-hint"></p>
+        <div class="modal-members-tools">
+          <button id="btn-members-select-online" type="button" class="btn btn-xs btn-ghost">全选在线</button>
+          <button id="btn-members-clear-all" type="button" class="btn btn-xs btn-ghost">清空选择</button>
+        </div>
+        <div id="members-modal-list" class="modal-members-list"></div>
+        <div class="modal-actions">
+          <button id="btn-cancel-members" type="button" class="btn btn-xs btn-ghost">取消</button>
+          <button id="btn-submit-members" type="button" class="btn btn-xs btn-primary">保存成员</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- __INLINE_SCRIPT__ -->
+</body>
+</html>

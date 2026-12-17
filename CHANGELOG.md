@@ -1,0 +1,71 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [1.0.0] - 2026-12-17
+
+### Added
+
+- **Advisory & Blocking File Locks (`file_locks`) + Hook Enforcement**:
+  - Added `sync_lock` agent MCP tool (`acquire`, `release`, `list`, `check`), `app_release_lock` UI tool (`force` unlock support), and `cli.mjs locks` CLI command.
+  - Supports exact paths as well as `*`, `?`, and `**` glob patterns (e.g., `src/auth/**`, `lib/*.mjs`), bidirectional pattern overlap detection, same-owner lease renewal, and automatic TTL expiration reaping (`10..86400` seconds).
+  - Enforced via `PreToolUse` (`scripts/hook.mjs` + `hooks.json`) on `edit_file`, `write_file`, `apply_edits`, and `mcp_agy-fast_fast_apply_edits`: active peer `exclusive` locks return `decision: "deny"` with a throttled `kind: "conflict"` urgent alert; `advisory` locks allow with a warning; un-locked concurrent file edits trigger throttled `PostToolUse` collision alerts.
+- **SQLite FTS5 Trigram Full-Text Search**:
+  - Added `messages_fts` virtual table (`tokenize='trigram'`) with `AFTER INSERT`, `AFTER DELETE`, and `AFTER UPDATE` triggers and idempotent one-time backfill for pre-v1.0 databases.
+  - Exposed via `sync_search`, `app_search`, `cli.mjs search`, and the dashboard search bar (`#search-input` with `250ms` debounce and `#search-result-banner`), automatically falling back to `LIKE` matching for `<3`-character queries.
+- **Structured Message Acknowledgments (`Request -> Ack -> Done/Blocked`)**:
+  - Added `requireAck` option to `sync_publish` and `app_post_message`, backed by `require_ack` column and `message_acks` table.
+  - Added `sync_ack` and `app_ack_message` tools supporting `ack`, `done`, and `blocked` transitions with optional notes, plus `#composer-require-ack` toggle and per-message `.ack-bar` status pills & action buttons (`⏳ 待确认`, `✓ 已确认`, `✔ 已完成`, `⛔ 已阻塞`).
+- **Shared Kanban Task Board & Dependencies**:
+  - Added `tasks` table, `sync_task` (`create`, `list`, `claim`, `update`, `delete`), `app_create_task`, `app_update_task`, `app_delete_task`, and `cli.mjs tasks`.
+  - Supports atomic `claim` race protection, `dependsOn` prerequisite resolution (`isDependencyBlocked`, `blockingTaskIds`), responsive 4-column Kanban (`待办` / `进行中` / `已阻塞` / `已完成`) on wide viewports, stacked cards on narrow viewports, and `#task-modal` creation UI.
+- **Pure-Node Git Branch & Worktree Context**:
+  - Added zero-subprocess `detectGitContext(dir)` (`node:fs` + `node:path`) inspecting `.git/HEAD` and `.git` worktree `gitdir:` pointers to populate `gitBranch` and `gitWorktree` (`⎇` badges) in session cards and snapshots.
+- **Safe Rich Markdown & Keyboard Shortcuts**:
+  - Added DOM-only `renderMessageBodyDom()` (`document.createElement` + `textContent`, zero untrusted `innerHTML`) supporting fenced code blocks with one-click copy, inline code, bold text, bullet lists, and `@alias` highlights.
+  - Added `Ctrl+K` / `/` quick search focus and `Escape` modal/confirm dismissal.
+- **Open-Source Packaging & CI**:
+  - Added MIT `LICENSE`, `CHANGELOG.md`, `CONTRIBUTING.md`, updated `.gitignore`, and added `.github/workflows/ci.yml` covering cross-platform test matrix (`ubuntu-latest`, `windows-latest`, `macos-latest`) and `ubuntu-latest` Headless Chrome CDP E2E tests.
+
+### Changed
+
+- Upgraded `plugin.json`, `package.json`, and `mcp-server.mjs` server metadata to `1.0.0`.
+- Expanded `mcp_config.json` eager agent tools from `6` to `10` (`sync_join`, `sync_leave`, `sync_publish`, `sync_read`, `sync_sessions`, `sync_topic`, `sync_lock`, `sync_ack`, `sync_search`, `sync_task`) and app-only UI tools from `10` to `16` (`27` total tools including `sync_dashboard`).
+- Updated `scripts/install.mjs` `DEV_ONLY_PATHS` to exclude `LICENSE`, `CHANGELOG.md`, `CONTRIBUTING.md`, `.github`, and `docs` so runtime installs retain exact `12`-file parity with zero `node_modules`.
+
+## [0.4.0] - 2026-12-17
+
+### Added
+
+- **Zero-Token Background Standby (`cli.mjs watch`)**:
+  - Added `cli.mjs watch --session <id> [--interval-ms 1000] [--timeout-sec 0] [--only-urgent]` for 0-token standby waiting without advancing read cursors, emitting `[SessionSync Watch] WAKEUP` upon new messages, supporting newer-watcher superseding, and supporting remote cancellation via `app_stop_watch`.
+- **True 3-State Presence & Message Delivery Receipts**:
+  - Distinguished `running` (`执行中`), `watching` (`值守待命`), `recent`, and `idle` (`已空闲`) session states across `store.mjs` and the dashboard UI.
+  - Added shared `computeMessageDelivery()` receipts (`✓ 已送达`, `部分送达 X/Y`, `投递中（值守/执行）`, `待唤醒（目标已空闲）`, `目标未入群/话题`, `暂无接收会话`) and composer readiness hints.
+
+## [0.3.0] - 2026-12-17
+
+### Added
+
+- **Task Channels & Feishu-Style Member-Scoped Topics**:
+  - Added custom channel creation (`+ 新建群聊`, `channels_meta`, `app_create_channel`, `app_set_channel_members`) with friendly `displayName` tabs.
+  - Added `sync_topic` (`create`, `list`, `join`, `leave`, `resolve`, `reopen`, `archive`), `topics` & `topic_members` tables, dual-cursor isolation (`topic_id IS NULL` vs `topic_id = ?`), `app_create_topic`, `app_set_topic_members`, `app_update_topic`, optional resolution channel announcements, and topic Markdown export.
+
+## [0.2.0] - 2026-12-17
+
+### Added
+
+- **Self-Contained Chinese MCP App Dashboard**:
+  - Added `sync_dashboard` (`ui://session-sync/dashboard.html`, `text/html;profile=mcp-app`) with dual Antigravity entrypoints (`aux_pane` with `hideFloatingComposer: true` and `global`).
+  - Built single-file CSP-compliant `dist/dashboard.html` from `ui/*` via `esbuild` (`scripts/build-ui.mjs`), backed by `_meta.ui.visibility: ["app"]` tools (`app_get_snapshot`, `app_post_message`, `app_rename_session`, `app_clear_channel`).
+
+## [0.1.0] - 2026-12-17
+
+### Added
+
+- **MVP SQLite WAL Bus & Lifecycle Hooks**:
+  - Implemented zero-dependency Node.js 24 ESM + built-in `node:sqlite` WAL store (`lib/store.mjs`) and dual-framing MCP stdio server (`lib/mcp-stdio.mjs`, `scripts/mcp-server.mjs`).
+  - Implemented 5 lifecycle hooks (`SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `Stop`), core `sync_*` tools (`sync_join`, `sync_leave`, `sync_publish`, `sync_read`, `sync_sessions`), CLI commands (`status`, `send`, `clear-channel`), and deterministic runtime installer (`scripts/install.mjs`).

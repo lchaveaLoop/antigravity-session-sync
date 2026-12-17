@@ -1,0 +1,46 @@
+{
+  "mcpServers": {
+    "bus": {
+      "command": "node",
+      "args": [
+        "--no-warnings",
+        "${PLUGIN_ROOT}/scripts/mcp-server.mjs"
+      ],
+      "env": {
+        "SESSION_SYNC_DATA_DIR": "${PLUGIN_DATA}"
+      },
+      "tools": {
+        "sync_join": {
+          "eager": true
+        },
+        "sync_leave": {
+          "eager": true
+        },
+        "sync_publish": {
+          "eager": true
+        },
+        "sync_read": {
+          "eager": true
+        },
+        "sync_sessions": {
+          "eager": true
+        },
+        "sync_topic": {
+          "eager": true
+        },
+        "sync_lock": {
+          "eager": true
+        },
+        "sync_ack": {
+          "eager": true
+        },
+        "sync_search": {
+          "eager": true
+        },
+        "sync_task": {
+          "eager": true
+        }
+      }
+    }
+  }
+}
