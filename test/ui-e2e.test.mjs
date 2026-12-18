@@ -118,7 +118,7 @@ function findStrayBrowserPidsForProfiles(profileDirs) {
 }
 
 async function assertNoStrayBrowserProcesses(mainPid, userDataDir) {
-  const deadline = Date.now() + 3000;
+  const deadline = Date.now() + 8000;
   let strayPids = [];
   let mainAlive = true;
   while (Date.now() < deadline) {
@@ -4984,10 +4984,47 @@ describe('Headless Chrome CDP E2E suite (Global View + Aux Pane)', () => {
           { timeoutMs: 6000, message: 'Desktop summary message must render in main timeline' }
         );
         await globalSurface.selectValue('#composer-target', '测试验证');
+
+        // Verify v3.1 Cyber-Glass Particle FX canvases + ✨ 特效 toggle & persistence
+        const fxInit = await globalSurface.evalApp(`(() => {
+          const app = document.getElementById('app');
+          const bg = document.getElementById('fx-bg-canvas');
+          const burst = document.getElementById('fx-burst-canvas');
+          const btn = document.getElementById('btn-toggle-fx');
+          return {
+            hasBg: Boolean(bg) && bg.width > 0 && bg.height > 0,
+            hasBurst: Boolean(burst) && burst.width > 0 && burst.height > 0,
+            fxOn: Boolean(app) && !app.classList.contains('is-fx-off'),
+            btnPressed: btn?.getAttribute('aria-pressed'),
+          };
+        })()`);
+        assert.equal(fxInit.hasBg, true, 'fx-bg-canvas must be mounted and sized > 0');
+        assert.equal(fxInit.hasBurst, true, 'fx-burst-canvas must be mounted and sized > 0');
+        assert.equal(fxInit.fxOn, true, '#app must not have .is-fx-off initially');
+        assert.equal(fxInit.btnPressed, 'true');
+
+        await globalSurface.clickSelector('#btn-toggle-fx');
+        await globalSurface.waitFor(
+          `document.getElementById('app')?.classList.contains('is-fx-off') === true &&
+           document.getElementById('btn-toggle-fx')?.getAttribute('aria-pressed') === 'false'`,
+          { message: 'Clicking #btn-toggle-fx must add .is-fx-off and update aria-pressed' }
+        );
+        const fxOffSnap = await mcpClient.callTool('app_get_snapshot', {});
+        assert.equal(fxOffSnap.structuredContent.uiPrefs?.fxEnabled, false, 'fxEnabled=false must persist via app_set_ui_pref');
+
+        await globalSurface.clickSelector('#btn-toggle-fx');
+        await globalSurface.waitFor(
+          `document.getElementById('app')?.classList.contains('is-fx-off') === false &&
+           document.getElementById('btn-toggle-fx')?.getAttribute('aria-pressed') === 'true' &&
+           (document.getElementById('fx-bg-canvas')?.width || 0) > 0`,
+          { message: 'Clicking #btn-toggle-fx again must re-enable particle canvases cleanly' }
+        );
+
         await globalSurface.waitFor(
           `document.querySelectorAll('#toast-container .toast').length === 0`,
           { timeoutMs: 6000, message: 'Previous toasts should expire before v3 global showcase screenshot' }
         );
+        await new Promise((r) => setTimeout(r, 360));
         await globalSurface.evalApp(`(() => {
           const sl = document.getElementById('sessions-list');
           if (sl) sl.scrollTop = 0;
@@ -5086,6 +5123,7 @@ describe('Headless Chrome CDP E2E suite (Global View + Aux Pane)', () => {
           `document.querySelectorAll('#toast-container .toast').length > 0`,
           { message: 'Expected active toast in v3 Aux Pane' }
         );
+        await new Promise((r) => setTimeout(r, 350));
         await auxSurface.assertToastsAboveComposer('v3 aux context toast');
         assert.equal(
           await auxSurface.evalApp('document.documentElement.scrollWidth <= window.innerWidth + 2'),

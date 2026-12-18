@@ -136,7 +136,11 @@ const state = {
     onboardingDismissed: false,
     collapseFileEdits: true,
     hideBlankIdleSessions: false,
+    fxEnabled: true,
   },
+  animatedSessionIds: new Set(),
+  animatedMsgSeqs: new Set(),
+  hasSeededAnimatedMsgs: false,
   onboardingForcedOpen: false,
   cheatsheetExpanded: false,
   expandedFoldKeys: new Set(),
@@ -186,10 +190,14 @@ const state = {
 };
 
 const els = {
+  appShell: document.getElementById('app'),
+  fxBgCanvas: document.getElementById('fx-bg-canvas'),
+  fxBurstCanvas: document.getElementById('fx-burst-canvas'),
   surfaceModeBadge: document.getElementById('surface-mode-badge'),
   livePill: document.getElementById('live-pill'),
   livePillText: document.getElementById('live-pill-text'),
   summaryBadge: document.getElementById('summary-badge'),
+  btnToggleFx: document.getElementById('btn-toggle-fx'),
   btnAutoRefresh: document.getElementById('btn-auto-refresh'),
   btnRefresh: document.getElementById('btn-refresh'),
   btnOpenCliSpawn: document.getElementById('btn-open-cli-spawn'),
@@ -705,6 +713,7 @@ function applySnapshot(snapshot, { resetUnread = false, forceScroll = false } = 
       onboardingDismissed: Boolean(snapshot.uiPrefs.onboardingDismissed),
       collapseFileEdits: snapshot.uiPrefs.collapseFileEdits !== false,
       hideBlankIdleSessions: Boolean(snapshot.uiPrefs.hideBlankIdleSessions),
+      fxEnabled: snapshot.uiPrefs.fxEnabled !== false,
     };
   }
 
@@ -986,6 +995,16 @@ function getFilteredSessions() {
 
 function renderTopbar() {
   const auxMode = isAuxSurface();
+  const fxActive = isFxEnabled();
+  if (els.appShell) {
+    els.appShell.classList.toggle('is-fx-off', !fxActive);
+  }
+  if (els.btnToggleFx) {
+    els.btnToggleFx.classList.toggle('is-active', fxActive);
+    els.btnToggleFx.setAttribute('aria-pressed', String(fxActive));
+  }
+  syncParticleFxState();
+
   els.surfaceModeBadge.textContent = auxMode ? '侧栏协同' : '全局总览';
   els.surfaceModeBadge.classList.toggle('is-aux', auxMode);
   els.surfaceModeBadge.title = auxMode
@@ -1077,10 +1096,22 @@ function renderChannelTabs() {
   els.channelTabs.replaceChildren(frag);
 }
 
-function buildSessionCardElement(s, { isDetailDrawer = false, chipOnly = false } = {}) {
+function buildSessionCardElement(s, { isDetailDrawer = false, chipOnly = false, staggerIdx = 0 } = {}) {
   const card = document.createElement('div');
   const isSelected = state.selectedSessionId === s.conversationId;
-  card.className = `session-card${isSelected && !isDetailDrawer ? ' is-selected' : ''}`;
+  const isCli = s.runtime === 'cli';
+  const classes = [
+    'session-card',
+    `is-state-${s.runState || 'idle'}`,
+    `is-runtime-${isCli ? 'cli' : 'desktop'}`,
+  ];
+  if (isSelected && !isDetailDrawer) classes.push('is-selected');
+  if (!isDetailDrawer && !state.animatedSessionIds.has(s.conversationId)) {
+    classes.push('is-entering');
+    card.style.setProperty('--stagger-idx', String(Math.min(Math.max(0, staggerIdx), 8)));
+    state.animatedSessionIds.add(s.conversationId);
+  }
+  card.className = classes.join(' ');
   card.dataset.sessionId = s.conversationId;
 
   const head = document.createElement('div');
@@ -1100,7 +1131,6 @@ function buildSessionCardElement(s, { isDetailDrawer = false, chipOnly = false }
 
   identity.append(aliasEl, idEl);
 
-  const isCli = s.runtime === 'cli';
   const headBadges = document.createElement('span');
   headBadges.className = 'session-head-badges';
 
@@ -1558,8 +1588,9 @@ function renderSessions() {
     frag.appendChild(buildCliJobCardElement(job, { compact: isCompactMobile }));
   }
 
+  let cardIdx = 0;
   const appendSessionCard = (s) => {
-    const card = buildSessionCardElement(s, { chipOnly: isCompactMobile });
+    const card = buildSessionCardElement(s, { chipOnly: isCompactMobile, staggerIdx: cardIdx++ });
     card.addEventListener('click', (e) => {
       if (e.target.closest('button, input, a, select, textarea, .rename-form')) return;
       toggleSessionSelection(s);
@@ -2644,6 +2675,7 @@ async function setUiPref(key, value) {
         onboardingDismissed: Boolean(sc.uiPrefs.onboardingDismissed),
         collapseFileEdits: sc.uiPrefs.collapseFileEdits !== false,
         hideBlankIdleSessions: Boolean(sc.uiPrefs.hideBlankIdleSessions),
+        fxEnabled: sc.uiPrefs.fxEnabled !== false,
       };
     } else if (sc?.snapshot) {
       applySnapshot(sc.snapshot);
@@ -2662,6 +2694,14 @@ function buildMessageCardElement(m, { canModelContext, canSendMessage }) {
   if (m.kind === 'file_edit') classes.push('is-file-edit');
   if (m.kind === 'conflict') classes.push('is-conflict');
   if (m.senderId === 'human-ui') classes.push('is-human');
+  if (!state.animatedMsgSeqs.has(m.seq)) {
+    classes.push('is-entering');
+    state.animatedMsgSeqs.add(m.seq);
+    if (state.animatedMsgSeqs.size > 500) {
+      const firstKey = state.animatedMsgSeqs.values().next().value;
+      if (firstKey !== undefined) state.animatedMsgSeqs.delete(firstKey);
+    }
+  }
   card.className = classes.join(' ');
   card.dataset.seq = String(m.seq);
 
@@ -2970,6 +3010,14 @@ function renderTimeline({ scrollToBottom = false } = {}) {
   const canModelContext = Boolean(state.hostCapabilities?.updateModelContext);
   const canSendMessage = Boolean(state.hostCapabilities?.message);
   const shouldFold = collapseEdits && state.kindFilter !== 'file_edit';
+
+  if (!state.hasSeededAnimatedMsgs && messages.length > 0) {
+    state.hasSeededAnimatedMsgs = true;
+    const animateTailStart = Math.max(0, messages.length - 5);
+    for (let idx = 0; idx < animateTailStart; idx++) {
+      state.animatedMsgSeqs.add(messages[idx].seq);
+    }
+  }
 
   const frag = document.createDocumentFragment();
   let i = 0;
@@ -3607,6 +3655,7 @@ async function sendHumanMessage() {
         'success'
       );
     }
+    spawnParticleBurst(els.composerSend, 'cyan');
   } catch (err) {
     showToast(`发送失败：${err instanceof Error ? err.message : String(err)}`, 'danger');
   } finally {
@@ -4123,6 +4172,7 @@ async function submitPlaybookModal() {
     }
     const label = PLAYBOOK_LABELS[playbookId] || playbookId;
     showToast(`已启动「${label}」协作流：创建话题与 3 项关联任务`, 'success');
+    spawnParticleBurst(els.btnOpenPlaybooks, 'violet');
 
     if (shouldSpawnNew) {
       const topicTitle = applied?.topic?.title || label;
@@ -4574,6 +4624,7 @@ async function submitCliSpawnModal() {
       renderAll();
     }
     showToast(`已拉起 ${launchedCount}/${totalCount} 个后台 agy CLI 协同终端`, 'success');
+    spawnParticleBurst(els.btnOpenCliSpawn, 'violet');
   } catch (err) {
     showToast(`拉起失败：${err instanceof Error ? err.message : String(err)}`, 'danger');
   } finally {
@@ -4783,6 +4834,7 @@ async function importCliSession(item, customAlias = '') {
         : entry
     );
     showToast(`已接管 CLI 会话「${importedSess?.alias || item.shortId}」并开启自动唤醒`, 'success');
+    spawnParticleBurst(els.btnOpenCliImport, 'emerald');
   } catch (err) {
     showToast(`接入失败：${err instanceof Error ? err.message : String(err)}`, 'danger');
   } finally {
@@ -5070,6 +5122,7 @@ async function sendCliConsoleInstruction() {
       await refreshSnapshot({ full: false });
     }
     showToast(`已向 @${sess?.alias || cid.slice(0, 6)} 发送紧急指令，CLI 将自动唤醒执行`, 'success');
+    spawnParticleBurst(els.btnCliConsoleSend, 'cyan');
     await fetchCliConsoleLogs(cid, { scrollToBottom: true });
   } catch (err) {
     showToast(`发送失败：${err instanceof Error ? err.message : String(err)}`, 'danger');
@@ -5296,6 +5349,9 @@ async function updateTaskStatusFromUi(taskId, status) {
     }
     const statusLabel = TASK_COLUMNS.find((c) => c.status === status)?.label || status;
     showToast(`任务状态已更新为「${statusLabel}」`, 'success');
+    if (status === 'done') {
+      spawnParticleBurst(els.timelineScroll, 'emerald');
+    }
   } catch (err) {
     showToast(`更新任务失败：${err instanceof Error ? err.message : String(err)}`, 'danger');
   } finally {
@@ -5382,6 +5438,8 @@ async function ackMessageFromUi(seq, status) {
       await refreshSnapshot({ full: true });
     }
     showToast(status === 'done' ? `已标记消息 #${seq} 完成` : `已确认消息 #${seq}`, 'success');
+    const ackTargetEl = els.timelineList?.querySelector(`.msg-card[data-seq="${seq}"]`) || els.timelineScroll;
+    spawnParticleBurst(ackTargetEl, 'emerald');
   } catch (err) {
     showToast(`回执失败：${err instanceof Error ? err.message : String(err)}`, 'danger');
   } finally {
@@ -5643,6 +5701,16 @@ async function refreshSnapshot({ full = false, forceScroll = false, manual = fal
 }
 
 function wireEvents() {
+  if (els.btnToggleFx) {
+    els.btnToggleFx.addEventListener('click', () => {
+      const next = !isFxEnabled();
+      setUiPref('fxEnabled', next);
+      if (next) {
+        requestAnimationFrame(() => spawnParticleBurst(els.btnToggleFx, 'cyan'));
+      }
+    });
+  }
+
   els.btnAutoRefresh.addEventListener('click', () => {
     state.autoRefresh = !state.autoRefresh;
     renderTopbar();
@@ -6214,7 +6282,352 @@ function wireEvents() {
   });
 }
 
-const app = new App({ name: '多会话同步控制台', version: '3.0.0' }, {});
+const app = new App({ name: '多会话同步控制台', version: '3.1.0' }, {});
+
+const fxRuntime = {
+  initialized: false,
+  rafId: 0,
+  width: 0,
+  height: 0,
+  dpr: 1,
+  nodes: [],
+  bursts: [],
+  rings: [],
+  pointer: { x: -9999, y: -9999, active: false },
+  lastFrameAt: 0,
+};
+
+function isFxEnabled() {
+  return state.uiPrefs?.fxEnabled !== false;
+}
+
+function getFxPalette() {
+  const explicitTheme = document.documentElement?.dataset?.theme;
+  const isLight = explicitTheme === 'light' || (
+    explicitTheme !== 'dark' &&
+    typeof window.matchMedia === 'function' &&
+    !window.matchMedia('(prefers-color-scheme: dark)').matches
+  );
+  if (isLight) {
+    return {
+      isLight: true,
+      nodes: ['37, 99, 235', '124, 58, 237', '13, 148, 136'],
+      presets: {
+        cyan: ['2, 132, 199', '79, 70, 229', '56, 189, 248'],
+        violet: ['124, 58, 237', '99, 102, 241', '14, 165, 233'],
+        emerald: ['5, 150, 105', '16, 185, 129', '14, 165, 233'],
+      },
+    };
+  }
+  return {
+    isLight: false,
+    nodes: ['56, 189, 248', '167, 139, 250', '52, 211, 153'],
+    presets: {
+      cyan: ['56, 189, 248', '99, 102, 241', '224, 242, 254'],
+      violet: ['167, 139, 250', '192, 132, 252', '56, 189, 248'],
+      emerald: ['52, 211, 153', '16, 185, 129', '125, 211, 252'],
+    },
+  };
+}
+
+function seedAmbientNodes(width, height, colors) {
+  const area = Math.max(1, width * height);
+  const count = Math.max(18, Math.min(48, Math.round(area / 21000)));
+  const nodes = [];
+  for (let i = 0; i < count; i++) {
+    nodes.push({
+      x: Math.random() * width,
+      y: Math.random() * height,
+      vx: (Math.random() - 0.5) * 0.42,
+      vy: (Math.random() - 0.5) * 0.42,
+      r: 1.25 + Math.random() * 1.45,
+      color: colors[i % colors.length],
+      phase: Math.random() * Math.PI * 2,
+    });
+  }
+  return nodes;
+}
+
+function resizeFxCanvases() {
+  if (!els.appShell || !els.fxBgCanvas || !els.fxBurstCanvas) return false;
+  const rect = els.appShell.getBoundingClientRect();
+  const w = Math.max(0, Math.round(rect.width || window.innerWidth || 0));
+  const h = Math.max(0, Math.round(rect.height || window.innerHeight || 0));
+  if (w === 0 || h === 0) return false;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  if (w !== fxRuntime.width || h !== fxRuntime.height || dpr !== fxRuntime.dpr) {
+    fxRuntime.width = w;
+    fxRuntime.height = h;
+    fxRuntime.dpr = dpr;
+    for (const canvas of [els.fxBgCanvas, els.fxBurstCanvas]) {
+      canvas.width = Math.round(w * dpr);
+      canvas.height = Math.round(h * dpr);
+    }
+    const palette = getFxPalette();
+    if (fxRuntime.nodes.length === 0) {
+      fxRuntime.nodes = seedAmbientNodes(w, h, palette.nodes);
+    } else {
+      const targetCount = Math.max(18, Math.min(48, Math.round((w * h) / 21000)));
+      for (const n of fxRuntime.nodes) {
+        if (n.x > w) n.x = Math.random() * w;
+        if (n.y > h) n.y = Math.random() * h;
+      }
+      while (fxRuntime.nodes.length < targetCount) {
+        fxRuntime.nodes.push(...seedAmbientNodes(w, h, palette.nodes).slice(0, 1));
+      }
+      if (fxRuntime.nodes.length > targetCount) {
+        fxRuntime.nodes.length = targetCount;
+      }
+    }
+  }
+  return true;
+}
+
+function spawnParticleBurst(targetElOrCoords, preset = 'cyan') {
+  if (!isFxEnabled()) return;
+  if (!fxRuntime.initialized) initParticleFxEngine();
+  resizeFxCanvases();
+  const w = fxRuntime.width || window.innerWidth || 800;
+  const h = fxRuntime.height || window.innerHeight || 600;
+  const shellRect = els.appShell ? els.appShell.getBoundingClientRect() : { left: 0, top: 0 };
+
+  let cx = w * 0.5;
+  let cy = h * 0.5;
+  if (targetElOrCoords && typeof targetElOrCoords.getBoundingClientRect === 'function') {
+    const r = targetElOrCoords.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0) {
+      cx = r.left + r.width * 0.5 - shellRect.left;
+      cy = r.top + r.height * 0.5 - shellRect.top;
+    }
+  } else if (targetElOrCoords && typeof targetElOrCoords.x === 'number' && typeof targetElOrCoords.y === 'number') {
+    cx = targetElOrCoords.x;
+    cy = targetElOrCoords.y;
+  }
+
+  const palette = getFxPalette();
+  const colors = palette.presets[preset] || palette.presets.cyan;
+  fxRuntime.rings.push({
+    x: cx,
+    y: cy,
+    r: 4,
+    maxR: 56,
+    alpha: 0.9,
+    color: colors[0],
+  });
+
+  const count = 26;
+  for (let i = 0; i < count; i++) {
+    const angle = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.35;
+    const speed = 1.9 + Math.random() * 4.1;
+    fxRuntime.bursts.push({
+      x: cx,
+      y: cy,
+      px: cx,
+      py: cy,
+      vx: Math.cos(angle) * speed,
+      vy: Math.sin(angle) * speed - 0.45,
+      r: 1.4 + Math.random() * 2.1,
+      alpha: 0.95,
+      decay: 0.02 + Math.random() * 0.016,
+      color: colors[i % colors.length],
+    });
+  }
+  syncParticleFxState();
+}
+
+function drawFxFrame(ts) {
+  fxRuntime.rafId = 0;
+  if (!isFxEnabled() || document.visibilityState === 'hidden') return;
+  if (!resizeFxCanvases()) return;
+
+  const dt = fxRuntime.lastFrameAt ? Math.min(2.2, Math.max(0.5, (ts - fxRuntime.lastFrameAt) / 16.6667)) : 1;
+  fxRuntime.lastFrameAt = ts;
+
+  const w = fxRuntime.width;
+  const h = fxRuntime.height;
+  const dpr = fxRuntime.dpr;
+  const palette = getFxPalette();
+  const hasHyperActivity = state.sessions.some((s) => s.runState === 'running') ||
+    (state.activeCliJobs || []).some((j) => j.status === 'spawning');
+  const speedScale = (hasHyperActivity ? 1.75 : 1) * dt;
+
+  const bgCtx = els.fxBgCanvas?.getContext('2d');
+  if (bgCtx) {
+    bgCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    bgCtx.clearRect(0, 0, w, h);
+
+    const nodes = fxRuntime.nodes;
+    for (let i = 0; i < nodes.length; i++) {
+      const n = nodes[i];
+      n.phase += 0.018 * speedScale;
+      if (fxRuntime.pointer.active) {
+        const dx = fxRuntime.pointer.x - n.x;
+        const dy = fxRuntime.pointer.y - n.y;
+        const dist = Math.hypot(dx, dy);
+        if (dist > 6 && dist < 135) {
+          const force = (1 - dist / 135) * 0.045 * dt;
+          n.vx += (-dy / dist) * force + (dx / dist) * force * 0.25;
+          n.vy += (dx / dist) * force + (dy / dist) * force * 0.25;
+        }
+      }
+      n.vx *= 0.996;
+      n.vy *= 0.996;
+      const maxSpeed = hasHyperActivity ? 0.95 : 0.62;
+      const sp = Math.hypot(n.vx, n.vy);
+      if (sp > maxSpeed) {
+        n.vx = (n.vx / sp) * maxSpeed;
+        n.vy = (n.vy / sp) * maxSpeed;
+      }
+      n.x += n.vx * speedScale;
+      n.y += n.vy * speedScale;
+      if (n.x < 0) { n.x = 0; n.vx = Math.abs(n.vx); }
+      else if (n.x > w) { n.x = w; n.vx = -Math.abs(n.vx); }
+      if (n.y < 0) { n.y = 0; n.vy = Math.abs(n.vy); }
+      else if (n.y > h) { n.y = h; n.vy = -Math.abs(n.vy); }
+    }
+
+    const linkDist = 112;
+    bgCtx.lineWidth = 0.85;
+    for (let i = 0; i < nodes.length; i++) {
+      const a = nodes[i];
+      for (let j = i + 1; j < nodes.length; j++) {
+        const b = nodes[j];
+        const dist = Math.hypot(a.x - b.x, a.y - b.y);
+        if (dist >= linkDist) continue;
+        const alpha = (1 - dist / linkDist) * (palette.isLight ? 0.26 : 0.28);
+        bgCtx.strokeStyle = `rgba(${a.color}, ${alpha.toFixed(3)})`;
+        bgCtx.beginPath();
+        bgCtx.moveTo(a.x, a.y);
+        bgCtx.lineTo(b.x, b.y);
+        bgCtx.stroke();
+
+        if (hasHyperActivity && ((i + j) % 7 === 0)) {
+          const t = (a.phase * 0.45) % 1;
+          const px = a.x + (b.x - a.x) * t;
+          const py = a.y + (b.y - a.y) * t;
+          bgCtx.fillStyle = `rgba(${palette.nodes[0]}, ${(alpha * 2.4).toFixed(3)})`;
+          bgCtx.beginPath();
+          bgCtx.arc(px, py, 1.4, 0, Math.PI * 2);
+          bgCtx.fill();
+        }
+      }
+
+      if (fxRuntime.pointer.active) {
+        const pDist = Math.hypot(a.x - fxRuntime.pointer.x, a.y - fxRuntime.pointer.y);
+        if (pDist < 135) {
+          const pAlpha = (1 - pDist / 135) * (palette.isLight ? 0.34 : 0.4);
+          bgCtx.strokeStyle = `rgba(${palette.nodes[0]}, ${pAlpha.toFixed(3)})`;
+          bgCtx.beginPath();
+          bgCtx.moveTo(a.x, a.y);
+          bgCtx.lineTo(fxRuntime.pointer.x, fxRuntime.pointer.y);
+          bgCtx.stroke();
+        }
+      }
+    }
+
+    for (let i = 0; i < nodes.length; i++) {
+      const n = nodes[i];
+      const pulse = 0.72 + Math.sin(n.phase) * 0.28;
+      const baseAlpha = (palette.isLight ? 0.52 : 0.65) * pulse;
+      bgCtx.fillStyle = `rgba(${n.color}, ${baseAlpha.toFixed(3)})`;
+      bgCtx.beginPath();
+      bgCtx.arc(n.x, n.y, n.r, 0, Math.PI * 2);
+      bgCtx.fill();
+    }
+  }
+
+  const burstCtx = els.fxBurstCanvas?.getContext('2d');
+  if (burstCtx) {
+    burstCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    burstCtx.clearRect(0, 0, w, h);
+
+    for (let i = fxRuntime.rings.length - 1; i >= 0; i--) {
+      const ring = fxRuntime.rings[i];
+      ring.r += (ring.maxR - ring.r) * 0.14 * dt + 0.9 * dt;
+      ring.alpha -= 0.036 * dt;
+      if (ring.alpha <= 0.02 || ring.r >= ring.maxR) {
+        fxRuntime.rings.splice(i, 1);
+        continue;
+      }
+      burstCtx.strokeStyle = `rgba(${ring.color}, ${ring.alpha.toFixed(3)})`;
+      burstCtx.lineWidth = 2.1;
+      burstCtx.beginPath();
+      burstCtx.arc(ring.x, ring.y, ring.r, 0, Math.PI * 2);
+      burstCtx.stroke();
+    }
+
+    for (let i = fxRuntime.bursts.length - 1; i >= 0; i--) {
+      const p = fxRuntime.bursts[i];
+      p.px = p.x;
+      p.py = p.y;
+      p.vx *= Math.pow(0.94, dt);
+      p.vy = p.vy * Math.pow(0.94, dt) - 0.02 * dt;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.alpha -= p.decay * dt;
+      if (p.alpha <= 0.02) {
+        fxRuntime.bursts.splice(i, 1);
+        continue;
+      }
+      burstCtx.strokeStyle = `rgba(${p.color}, ${(p.alpha * 0.72).toFixed(3)})`;
+      burstCtx.lineWidth = Math.max(1, p.r * 0.75);
+      burstCtx.beginPath();
+      burstCtx.moveTo(p.px, p.py);
+      burstCtx.lineTo(p.x, p.y);
+      burstCtx.stroke();
+
+      burstCtx.fillStyle = `rgba(${p.color}, ${p.alpha.toFixed(3)})`;
+      burstCtx.beginPath();
+      burstCtx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+      burstCtx.fill();
+    }
+  }
+
+  fxRuntime.rafId = requestAnimationFrame(drawFxFrame);
+}
+
+function syncParticleFxState() {
+  if (!fxRuntime.initialized) return;
+  const active = isFxEnabled() && document.visibilityState !== 'hidden';
+  if (!active) {
+    if (fxRuntime.rafId) {
+      cancelAnimationFrame(fxRuntime.rafId);
+      fxRuntime.rafId = 0;
+    }
+    fxRuntime.lastFrameAt = 0;
+    for (const canvas of [els.fxBgCanvas, els.fxBurstCanvas]) {
+      const ctx = canvas?.getContext('2d');
+      if (ctx && canvas) ctx.clearRect(0, 0, canvas.width, canvas.height);
+    }
+    return;
+  }
+  if (!fxRuntime.rafId) {
+    resizeFxCanvases();
+    fxRuntime.rafId = requestAnimationFrame(drawFxFrame);
+  }
+}
+
+function initParticleFxEngine() {
+  if (fxRuntime.initialized) return;
+  fxRuntime.initialized = true;
+  if (typeof ResizeObserver === 'function' && els.appShell) {
+    const ro = new ResizeObserver(() => resizeFxCanvases());
+    ro.observe(els.appShell);
+  }
+  window.addEventListener('resize', resizeFxCanvases);
+  window.addEventListener('pointermove', (e) => {
+    if (!els.appShell || !isFxEnabled()) return;
+    const rect = els.appShell.getBoundingClientRect();
+    fxRuntime.pointer.x = e.clientX - rect.left;
+    fxRuntime.pointer.y = e.clientY - rect.top;
+    fxRuntime.pointer.active = true;
+  });
+  window.addEventListener('pointerleave', () => {
+    fxRuntime.pointer.active = false;
+  });
+  document.addEventListener('visibilitychange', syncParticleFxState);
+  syncParticleFxState();
+}
 
 // Register all SDK handlers BEFORE connect() so no host notification is missed.
 app.ontoolinput = (params) => {
@@ -6249,6 +6662,7 @@ app.onhostcontextchanged = (ctx) => {
 };
 
 async function init() {
+  initParticleFxEngine();
   wireEvents();
   renderAll();
   try {

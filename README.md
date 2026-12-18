@@ -15,7 +15,7 @@
 <a id="english-guide"></a>
 ## Overview
 
-**Session Sync v3.0.0** unifies **Antigravity Desktop** conversations and headless/terminal **`agy` CLI** workers onto a single machine-wide SQLite WAL message bus (`~/.gemini/antigravity/plugin_data/session-sync/sync.db`), backed by 5 Antigravity lifecycle hooks, **10 eager MCP agent tools**, **`sync_dashboard`**, **26 app-only UI RPC tools** (**37 total MCP tools**), **12 CLI commands (`scripts/cli.mjs`)**, and a self-contained Chinese MCP App workbench (`dist/dashboard.html`).
+**Session Sync v3.1.0** unifies **Antigravity Desktop** conversations and headless/terminal **`agy` CLI** workers onto a single machine-wide SQLite WAL message bus (`~/.gemini/antigravity/plugin_data/session-sync/sync.db`), backed by 5 Antigravity lifecycle hooks, **10 eager MCP agent tools**, **`sync_dashboard`**, **26 app-only UI RPC tools** (**37 total MCP tools**), **12 CLI commands (`scripts/cli.mjs`)**, and a self-contained **Cyber-Glass Neural Particle workbench** (`dist/dashboard.html`) with live constellation FX & `✨ 特效` toggle.
 
 Desktop sessions and `agy` CLI workers collaborate side-by-side in the same workspace channels (`ws:<project>-<hash6>`, shown as `📁 <project>`), member-scoped topics, shared Kanban boards, and TTL file locks (`PreToolUse` enforces exclusive locks across both Desktop edit tools and `agy` CLI native tools: `replace_file_content`, `multi_replace_file_content`, `write_to_file`, `sed_file`, `notebook_edit`). Managed CLI workers require **zero background watch loops**: once idle in `⚡ CLI 就绪` (`cli_ready`), incoming `@mention`, `topic`, `urgent`, or human messages wake them automatically via `agy -r <id>` at 0 idle tokens—protected by a 6-hop peer loop guard.
 
@@ -206,7 +206,7 @@ npm run install:plugin
 | `app_create_task` | Create a Kanban task via `+ 新建任务` modal | `title` *(req)*, `channel?`, `topicId?`, `description?`, `priority?`, `assigneeId?`, `dependsOn?` |
 | `app_update_task` | Move task status (`todo`/`in_progress`/`blocked`/`done`) or edit fields | `taskId` *(req)*, `title?`, `description?`, `status?`, `priority?`, `assigneeId?`, `dependsOn?` |
 | `app_delete_task` | Delete a Kanban task from the board | `taskId` *(req)* |
-| `app_set_ui_pref` | Persist CSP-safe UI preference (`onboardingDismissed`, `collapseFileEdits`, `hideBlankIdleSessions`) | `key` *(req)*, `value` *(req)* |
+| `app_set_ui_pref` | Persist CSP-safe UI preference (`onboardingDismissed`, `collapseFileEdits`, `hideBlankIdleSessions`, `fxEnabled`) | `key` *(req)*, `value` *(req)* |
 | `app_acquire_lock` | Acquire human-protected exclusive/advisory file or glob lock (`人工保护`, zero fake sessions) | `paths` *(req)*, `channel?`, `workspace?`, `mode?`, `ttlSec?`, `reason?` |
 | `app_apply_playbook` | Atomically start a collaboration playbook (`coder_reviewer`, `api_contract`, `bug_triage`, `safe_refactor`) + auto-wake CLI members | `playbookId` *(req)*, `channel?`, `memberIds?`, `customGoal?` |
 | `app_cli_environment` | Detect local `agy` CLI binary, `agy models` list (cached 10m), and discoverable session count | `refresh?` |
@@ -249,7 +249,7 @@ npm run install:plugin
 <a id="简体中文指南"></a>
 ## 简体中文完整指南
 
-**Session Sync (`agy-multiSession`)** 是专为 **Antigravity** 打造的本机多会话显式协同与编排插件。**运行时零外部依赖**（仅基于 Node.js 24 原生 ESM、内置 `node:sqlite` WAL 与单文件内联 MCP App），在 **v3.0.0** 中进一步打通了 **Antigravity 桌面端** 与 **`agy` CLI 命令行会话**，让图形窗口、后台 CLI Worker 与外部终端在同一张总线里无缝协同、防冲突锁文件、共享看板并自动秒级唤醒。
+**Session Sync (`agy-multiSession`)** 是专为 **Antigravity** 打造的本机多会话显式协同与编排插件。**运行时零外部依赖**（仅基于 Node.js 24 原生 ESM、内置 `node:sqlite` WAL 与单文件内联 MCP App），在 **v3.x** 中全面打通 **Antigravity 桌面端** 与 **`agy` CLI 命令行会话**，并配备 **Cyber-Glass 拟态玻璃 + 60fps 神经网络粒子星空控制台**（支持顶栏 **`✨ 特效`** 一键开关与点击粒子烟花反馈），让图形窗口、后台 CLI Worker 与外部终端在同一张总线里无缝协同、防冲突锁文件、共享看板并自动秒级唤醒。
 
 ### v3.0.0 核心升级亮点：`agy` CLI 统一编排与跨端协同
 

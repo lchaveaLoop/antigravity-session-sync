@@ -49,7 +49,12 @@ async function main() {
     throw new Error('ui/template.html missing <!-- __INLINE_SCRIPT__ --> marker');
   }
 
-  const finalHtml = templateHtml
+  const compactTemplate = templateHtml
+    .replace(/^[ \t]+/gm, '')
+    .replace(/\r?\n+/g, '\n')
+    .trim();
+
+  const finalHtml = compactTemplate
     .replace('<!-- __INLINE_STYLES__ -->', () => `<style>${inlineCss}</style>`)
     .replace('<!-- __INLINE_SCRIPT__ -->', () => `<script>${inlineJs}</script>`);
 

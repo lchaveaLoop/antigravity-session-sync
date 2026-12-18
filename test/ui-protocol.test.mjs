@@ -643,14 +643,14 @@ describe('MCP App protocol, resources, and UI tools suite', () => {
     const client = new McpStdioClient(dataDir, 'ndjson');
     try {
       const init = await client.initialize();
-      assert.equal(init.serverInfo?.version, '3.0.0');
+      assert.equal(init.serverInfo?.version, '3.1.0');
       assert.ok(init.capabilities && typeof init.capabilities.tools === 'object', 'capabilities.tools must be advertised');
       assert.ok(init.capabilities && typeof init.capabilities.resources === 'object', 'capabilities.resources must be advertised');
 
       const pluginJson = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'plugin.json'), 'utf8'));
       const pkgJson = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'package.json'), 'utf8'));
-      assert.equal(pluginJson.version, '3.0.0');
-      assert.equal(pkgJson.version, '3.0.0');
+      assert.equal(pluginJson.version, '3.1.0');
+      assert.equal(pkgJson.version, '3.1.0');
 
       const mcpConfig = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'mcp_config.json'), 'utf8'));
       const eagerTools = mcpConfig?.mcpServers?.bus?.tools || {};
@@ -810,6 +810,7 @@ describe('MCP App protocol, resources, and UI tools suite', () => {
         onboardingDismissed: false,
         collapseFileEdits: true,
         hideBlankIdleSessions: false,
+        fxEnabled: true,
       });
 
       const payloadBytes = Buffer.byteLength(JSON.stringify(dash.result), 'utf8');
@@ -1934,7 +1935,7 @@ describe('v1.0.0 MCP App locks, search, acks, tasks & CLI protocol suite', () =>
 });
 
 describe('v2.0.0 MCP App uiPrefs, human-ui locks, and collaboration playbooks protocol suite', () => {
-  it('app_set_ui_pref persists onboardingDismissed, collapseFileEdits, and hideBlankIdleSessions into getDashboardSnapshot().uiPrefs across restarts', async () => {
+  it('app_set_ui_pref persists onboardingDismissed, collapseFileEdits, hideBlankIdleSessions, and fxEnabled into getDashboardSnapshot().uiPrefs across restarts', async () => {
     const dataDir = createTempDir('ui-proto-v2-prefs-');
     const client1 = new McpStdioClient(dataDir, 'ndjson');
     try {
@@ -1946,6 +1947,7 @@ describe('v2.0.0 MCP App uiPrefs, human-ui locks, and collaboration playbooks pr
         onboardingDismissed: false,
         collapseFileEdits: true,
         hideBlankIdleSessions: false,
+        fxEnabled: true,
       });
 
       const badPref = await client1.callTool('app_set_ui_pref', { key: 'unknownPref', value: true });
@@ -1958,6 +1960,7 @@ describe('v2.0.0 MCP App uiPrefs, human-ui locks, and collaboration playbooks pr
         onboardingDismissed: true,
         collapseFileEdits: true,
         hideBlankIdleSessions: false,
+        fxEnabled: true,
       });
       assert.deepStrictEqual(p1.structuredContent.snapshot.uiPrefs, p1.structuredContent.uiPrefs);
 
@@ -1965,10 +1968,13 @@ describe('v2.0.0 MCP App uiPrefs, human-ui locks, and collaboration playbooks pr
       assert.equal(p2.isError, false, p2.text);
       const p3 = await client1.callTool('app_set_ui_pref', { key: 'hideBlankIdleSessions', value: true });
       assert.equal(p3.isError, false, p3.text);
-      assert.deepStrictEqual(p3.structuredContent.snapshot.uiPrefs, {
+      const p4 = await client1.callTool('app_set_ui_pref', { key: 'fxEnabled', value: false });
+      assert.equal(p4.isError, false, p4.text);
+      assert.deepStrictEqual(p4.structuredContent.snapshot.uiPrefs, {
         onboardingDismissed: true,
         collapseFileEdits: false,
         hideBlankIdleSessions: true,
+        fxEnabled: false,
       });
     } finally {
       await client1.close();
@@ -1984,6 +1990,7 @@ describe('v2.0.0 MCP App uiPrefs, human-ui locks, and collaboration playbooks pr
         onboardingDismissed: true,
         collapseFileEdits: false,
         hideBlankIdleSessions: true,
+        fxEnabled: false,
       });
     } finally {
       await client2.close();

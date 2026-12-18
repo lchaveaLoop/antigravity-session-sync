@@ -3456,11 +3456,13 @@ describe('v2.0.0 UX backend suite (taskSummary, /compact hook, uiPrefs, human lo
         onboardingDismissed: false,
         collapseFileEdits: true,
         hideBlankIdleSessions: false,
+        fxEnabled: true,
       });
       assert.deepStrictEqual(store1.getDashboardSnapshot({}).uiPrefs, {
         onboardingDismissed: false,
         collapseFileEdits: true,
         hideBlankIdleSessions: false,
+        fxEnabled: true,
       });
 
       assert.throws(() => store1.setUiPref({ key: 'invalidKey', value: true }), /Invalid uiPref key/);
@@ -3471,11 +3473,14 @@ describe('v2.0.0 UX backend suite (taskSummary, /compact hook, uiPrefs, human lo
       assert.equal(after2.collapseFileEdits, false);
       const after3 = store1.setUiPref({ key: 'hideBlankIdleSessions', value: 1 });
       assert.equal(after3.hideBlankIdleSessions, true);
+      const after4 = store1.setUiPref({ key: 'fxEnabled', value: false });
+      assert.equal(after4.fxEnabled, false);
 
       assert.deepStrictEqual(store1.getDashboardSnapshot({}).uiPrefs, {
         onboardingDismissed: true,
         collapseFileEdits: false,
         hideBlankIdleSessions: true,
+        fxEnabled: false,
       });
     } finally {
       store1.close();
@@ -3488,11 +3493,13 @@ describe('v2.0.0 UX backend suite (taskSummary, /compact hook, uiPrefs, human lo
         onboardingDismissed: true,
         collapseFileEdits: false,
         hideBlankIdleSessions: true,
+        fxEnabled: false,
       });
       assert.deepStrictEqual(store2.getDashboardSnapshot({}).uiPrefs, {
         onboardingDismissed: true,
         collapseFileEdits: false,
         hideBlankIdleSessions: true,
+        fxEnabled: false,
       });
     } finally {
       store2.close();

@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.1.0] - 2026-12-18
+
+### Added
+
+- **Cyber-Glass Neural Mission Control UI & Particle Engine (`ui/template.html`, `ui/styles.css`, `ui/app.js`)**:
+  - Added dual 60fps 2D Canvas layers (`#fx-bg-canvas` neural constellation + `#fx-burst-canvas` shockwave spark bursts) with theme-aware neon/sapphire palettes, interactive cursor tether & tangential swirl, HiDPI scaling, automatic pause when hidden/off, and Hyper-Sync edge light pulses whenever a session or CLI job is actively running.
+  - Added topbar **`✨ 特效`** (`#btn-toggle-fx`) toggle persisted via `app_set_ui_pref` (`fxEnabled: true` default in `lib/store.mjs` & `scripts/mcp-server.mjs`), adding `.is-fx-off` to `#app` and zeroing GPU/RAF usage when toggled off.
+  - Upgraded dark & light themes to frosted aurora glassmorphism (translucent `backdrop-filter: blur(14px)` topbar/sidebar/composer, animated holographic horizon line, diagonal-sheen gradient CTAs, running-CLI top energy beam `::before`, state halos, radar pulse live dots, staggered `.is-entering` card springs, and cyber-grid `#cli-console-log`), while keeping `dist/dashboard.html < 512 KiB` via whitespace compaction in `scripts/build-ui.mjs`.
+
 ## [3.0.0] - 2026-12-18
 
 ### Added

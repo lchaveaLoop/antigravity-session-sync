@@ -82,7 +82,7 @@ function jsonText(obj) {
 
 const server = new SimpleMcpServer({
   name: 'session-sync-bus',
-  version: '3.0.0',
+  version: '3.1.0',
 });
 
 server.registerTool(
@@ -1524,13 +1524,13 @@ server.registerTool(
 server.registerTool(
   {
     name: 'app_set_ui_pref',
-    description: 'Persist a CSP-safe UI preference (onboardingDismissed, collapseFileEdits, hideBlankIdleSessions) into SQLite.',
+    description: 'Persist a CSP-safe UI preference (onboardingDismissed, collapseFileEdits, hideBlankIdleSessions, fxEnabled) into SQLite.',
     inputSchema: {
       type: 'object',
       properties: {
         key: {
           type: 'string',
-          enum: ['onboardingDismissed', 'collapseFileEdits', 'hideBlankIdleSessions'],
+          enum: ['onboardingDismissed', 'collapseFileEdits', 'hideBlankIdleSessions', 'fxEnabled'],
           description: 'Preference key.',
         },
         value: {

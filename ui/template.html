@@ -8,6 +8,7 @@
 </head>
 <body>
   <div id="app" class="app-shell">
+    <canvas id="fx-bg-canvas" class="fx-canvas fx-bg-canvas" aria-hidden="true"></canvas>
     <header class="topbar">
       <div class="topbar-main">
         <div class="brand-group">
@@ -31,6 +32,9 @@
           </button>
           <button id="btn-open-guide" type="button" class="btn btn-xs btn-ghost" title="查看新手向导与常用对话口令">
             🧭 怎么用
+          </button>
+          <button id="btn-toggle-fx" type="button" class="btn btn-xs btn-ghost is-active" aria-pressed="true" title="切换粒子星空背景与交互动态特效">
+            ✨ 特效
           </button>
           <button id="btn-auto-refresh" type="button" class="btn btn-ghost is-active" aria-pressed="true" title="切换 2 秒自动轮询">
             自动刷新
@@ -761,6 +765,7 @@
         </div>
       </div>
     </div>
+    <canvas id="fx-burst-canvas" class="fx-canvas fx-burst-canvas" aria-hidden="true"></canvas>
   </div>
 
   <!-- __INLINE_SCRIPT__ -->
