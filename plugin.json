@@ -1,8 +1,8 @@
 {
   "name": "session-sync",
   "displayName": "Session Sync",
-  "version": "2.0.0",
-  "description": "Local multi-session explicit message synchronization for concurrent Antigravity conversations via SQLite WAL, lifecycle hooks, and MCP bus tools.",
+  "version": "3.0.0",
+  "description": "Unified Desktop + agy CLI multi-session synchronization, zero-watch auto-wake orchestration, file-lock enforcement, FTS5 search, and MCP App console via local SQLite WAL.",
   "suggestedPrompts": [
     "Join a shared sync channel with a role alias and check active peer sessions",
     "Broadcast an interface update or handoff note to another active session",

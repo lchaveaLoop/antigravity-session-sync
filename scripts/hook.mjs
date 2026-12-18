@@ -55,21 +55,53 @@ function relativizeFilePath(filePath, baseDir) {
   return trimmed.replace(/\\/g, '/');
 }
 
+const CLI_EDIT_TOOL_NAMES = [
+  'edit_file',
+  'write_file',
+  'apply_edits',
+  'replace_file_content',
+  'multi_replace_file_content',
+  'write_to_file',
+  'sed_file',
+  'notebook_edit',
+];
+
+function isEditToolName(toolName) {
+  return CLI_EDIT_TOOL_NAMES.some((suffix) => toolName === suffix || toolName.endsWith(`_${suffix}`) || toolName.endsWith(`:${suffix}`) || toolName.endsWith(`/${suffix}`));
+}
+
+function pickEditPathArg(obj) {
+  if (!obj || typeof obj !== 'object') return '';
+  return (
+    obj.TargetFile ??
+    obj.targetFile ??
+    obj.FilePath ??
+    obj.filePath ??
+    obj.NotebookPath ??
+    obj.notebook_path ??
+    obj.Path ??
+    obj.path ??
+    obj.file_path ??
+    obj.target_file ??
+    ''
+  );
+}
+
 function extractEditedFiles(toolName, args, baseDir) {
   const candidates = [];
-  if (toolName.endsWith('edit_file') || toolName.endsWith('write_file')) {
-    const p = args.Path ?? args.path ?? args.file_path ?? args.target_file;
-    if (typeof p === 'string' && p.trim()) candidates.push(p);
-  } else if (toolName.endsWith('apply_edits')) {
-    const topPath = args.Path ?? args.path ?? args.file_path ?? args.target_file;
+  if (toolName.endsWith('apply_edits')) {
+    const topPath = pickEditPathArg(args);
     if (typeof topPath === 'string' && topPath.trim()) candidates.push(topPath);
     const edits = Array.isArray(args.edits) ? args.edits : [];
     for (const item of edits) {
-      const p = item && (item.path ?? item.Path ?? item.file_path ?? item.target_file);
+      const p = pickEditPathArg(item);
       if (typeof p === 'string' && p.trim()) {
         candidates.push(p);
       }
     }
+  } else if (isEditToolName(toolName)) {
+    const p = pickEditPathArg(args);
+    if (typeof p === 'string' && p.trim()) candidates.push(p);
   }
   return candidates
     .map((p) => relativizeFilePath(p, baseDir))
@@ -77,7 +109,7 @@ function extractEditedFiles(toolName, args, baseDir) {
 }
 
 function handleSessionStart(payload, context) {
-  const { conversationId, workspace, cwd, modelName, lastUserInput } = context;
+  const { conversationId, workspace, cwd, modelName, lastUserInput, runtime, cliManaged, cliAutoWake, initAlias, initChannel } = context;
   if (!conversationId) {
     writeOut({});
     return;
@@ -86,17 +118,31 @@ function handleSessionStart(payload, context) {
   const store = openStore();
   try {
     store.setMeta('last_hook_db_path', store.dbPath);
-    const session = store.upsertSession({
+    let session = store.upsertSession({
       conversationId,
       workspace,
       cwd,
       modelName,
+      alias: initAlias || '',
       lastUserInput,
       resetStopCount: true,
       autoSubscribeDefault: true,
       initialUnreadWindowMs: 30 * 60 * 1000,
       runState: 'running',
+      runtime,
+      cliManaged,
+      cliAutoWake,
     });
+    if (initChannel) {
+      const joined = store.joinChannel({
+        conversationId,
+        channel: initChannel,
+        alias: initAlias || undefined,
+        workspace,
+        cwd,
+      });
+      if (joined?.session) session = joined.session;
+    }
     const peersInfo = store.listSessions({
       conversationId,
       channel: session.defaultChannel,
@@ -142,7 +188,7 @@ function handleSessionStart(payload, context) {
 }
 
 function handlePreInvocation(payload, context) {
-  const { conversationId, workspace, cwd, modelName, lastUserInput } = context;
+  const { conversationId, workspace, cwd, modelName, lastUserInput, runtime, cliManaged, cliAutoWake } = context;
   if (!conversationId) {
     writeOut({});
     return;
@@ -162,6 +208,9 @@ function handlePreInvocation(payload, context) {
       resetStopCount: invocationNum === 0,
       autoSubscribeDefault: true,
       runState: isCompact ? null : 'running',
+      runtime,
+      cliManaged,
+      cliAutoWake,
     });
     const { messages, remainingCount } = store.pullUnread({
       conversationId,
@@ -190,16 +239,12 @@ function handlePreInvocation(payload, context) {
 }
 
 function handlePreToolUse(payload, context) {
-  const { conversationId, workspace, cwd, modelName, lastUserInput } = context;
+  const { conversationId, workspace, cwd, modelName, lastUserInput, runtime, cliManaged, cliAutoWake } = context;
   const toolCall = payload.toolCall || payload.tool_call || {};
   const toolName = String(toolCall.name || toolCall.toolName || toolCall.tool_name || '');
   const args = parseToolArgs(toolCall.args ?? toolCall.arguments ?? toolCall.toolInput ?? toolCall.tool_input);
 
-  const isEditTool = (
-    toolName.endsWith('edit_file') ||
-    toolName.endsWith('write_file') ||
-    toolName.endsWith('apply_edits')
-  );
+  const isEditTool = isEditToolName(toolName);
 
   // Touch session silently when sync or edit tools run, and check active file locks on edits
   if (conversationId) {
@@ -213,6 +258,9 @@ function handlePreToolUse(payload, context) {
         lastUserInput,
         autoSubscribeDefault: true,
         runState: 'running',
+        runtime,
+        cliManaged,
+        cliAutoWake,
       });
 
       if (isEditTool) {
@@ -312,7 +360,7 @@ function handlePostToolUse(payload, context) {
 }
 
 function handleStop(payload, context) {
-  const { conversationId, workspace, cwd, modelName } = context;
+  const { conversationId, workspace, cwd, modelName, runtime, cliManaged, cliAutoWake } = context;
   const continuationActive = Boolean(payload.continuationActive ?? payload.continuation_active);
   const terminationReason = String(payload.terminationReason ?? payload.termination_reason ?? '');
 
@@ -335,6 +383,9 @@ function handleStop(payload, context) {
       cwd,
       modelName,
       autoSubscribeDefault: true,
+      runtime,
+      cliManaged,
+      cliAutoWake,
     });
     if (store.getStopContinueCount(conversationId) >= 1) {
       store.setSessionRunState(conversationId, 'idle');
@@ -424,7 +475,27 @@ async function main() {
     const workspace = extractPrimaryWorkspace(payload.workspacePaths ?? payload.workspace_paths, cwd);
     const modelName = String(payload.modelName ?? payload.model_name ?? '').trim();
     const lastUserInput = String(payload.lastUserInput ?? payload.last_user_input ?? '').trim();
-    const context = { conversationId, workspace, cwd, modelName, lastUserInput };
+    const isCliRuntime = process.env.SESSION_SYNC_RUNTIME === 'cli'
+      || /antigravity-cli/i.test(String(process.env.PLUGIN_DATA || ''));
+    const isCliManaged = process.env.SESSION_SYNC_CLI_MANAGED === '1';
+    const initAlias = typeof process.env.SESSION_SYNC_INIT_ALIAS === 'string'
+      ? process.env.SESSION_SYNC_INIT_ALIAS.trim()
+      : '';
+    const initChannel = typeof process.env.SESSION_SYNC_INIT_CHANNEL === 'string'
+      ? process.env.SESSION_SYNC_INIT_CHANNEL.trim()
+      : '';
+    const context = {
+      conversationId,
+      workspace,
+      cwd,
+      modelName,
+      lastUserInput,
+      runtime: isCliRuntime ? 'cli' : undefined,
+      cliManaged: isCliManaged ? true : undefined,
+      cliAutoWake: isCliRuntime ? true : undefined,
+      initAlias,
+      initChannel,
+    };
 
     switch (eventName) {
       case 'SessionStart':

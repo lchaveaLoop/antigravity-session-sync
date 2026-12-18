@@ -1,10 +1,10 @@
 {
   "name": "agy-multisession",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "private": true,
   "type": "module",
   "license": "MIT",
-  "description": "Antigravity local multi-session message synchronization plugin (session-sync)",
+  "description": "Antigravity unified Desktop + agy CLI local multi-session message synchronization plugin (session-sync)",
   "repository": {
     "type": "git",
     "url": "https://github.com/lchaveaLoop/antigravity-session-sync.git"
@@ -15,6 +15,7 @@
   },
   "keywords": [
     "antigravity",
+    "agy-cli",
     "mcp",
     "mcp-apps",
     "multi-agent",

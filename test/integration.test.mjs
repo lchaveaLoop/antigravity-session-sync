@@ -9,12 +9,14 @@ import { after, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   RUNNING_STALE_SEC,
+  deriveDefaultChannel,
   detectGitContext,
   extractCleanTaskSummary,
   matchPathPattern,
   normalizeWorkspaceKey,
   openStore,
 } from '../lib/store.mjs';
+import { isPidAlive, killProcessTree } from '../lib/cli-runner.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -24,9 +26,11 @@ const HOOKS_CONFIG = path.join(PLUGIN_ROOT, 'hooks.json');
 const MCP_SCRIPT = path.join(PLUGIN_ROOT, 'scripts', 'mcp-server.mjs');
 const CLI_SCRIPT = path.join(PLUGIN_ROOT, 'scripts', 'cli.mjs');
 const STORE_MODULE = path.join(PLUGIN_ROOT, 'lib', 'store.mjs');
+const CLI_RUNNER_MODULE = path.join(PLUGIN_ROOT, 'lib', 'cli-runner.mjs');
 
 const tempDirs = [];
 const activeWatchChildren = new Set();
+const activeWorkerPids = new Set();
 
 function createTempDir(prefix = 'session-sync-int-') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -354,6 +358,13 @@ after(() => {
     }
   }
   activeWatchChildren.clear();
+
+  for (const pid of activeWorkerPids) {
+    if (isPidAlive(pid)) {
+      killProcessTree(pid);
+    }
+  }
+  activeWorkerPids.clear();
 
   for (const dir of tempDirs) {
     try {
@@ -3699,6 +3710,872 @@ describe('v2.0.0 UX backend suite (taskSummary, /compact hook, uiPrefs, human lo
     } finally {
       db.close();
     }
+  });
+});
+
+describe('v3.0 agy CLI Hook Suite', () => {
+  it('hooks.json matchers and hook.mjs PreToolUse/PostToolUse support all 5 agy CLI edit tools with TargetFile/FilePath/NotebookPath', async () => {
+    const dataDir = createTempDir('v3-cli-hooks-');
+    const ws = path.join(createTempDir('v3-cli-ws-'), 'CliHookRepo');
+    fs.mkdirSync(path.join(ws, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(ws, 'nb'), { recursive: true });
+
+    const hooksCfg = JSON.parse(fs.readFileSync(HOOKS_CONFIG, 'utf8'));
+    const preMatcher = new RegExp(hooksCfg['session-sync'].PreToolUse[0].matcher);
+    const postMatcher = new RegExp(hooksCfg['session-sync'].PostToolUse[0].matcher);
+
+    const cliTools = [
+      { tool: 'replace_file_content', argKey: 'TargetFile', relPath: 'src/replace-target.mjs' },
+      { tool: 'multi_replace_file_content', argKey: 'TargetFile', relPath: 'src/multi-target.mjs' },
+      { tool: 'write_to_file', argKey: 'TargetFile', relPath: 'src/write-target.mjs' },
+      { tool: 'sed_file', argKey: 'FilePath', relPath: 'src/sed-target.mjs' },
+      { tool: 'notebook_edit', argKey: 'NotebookPath', relPath: 'nb/analysis.ipynb' },
+    ];
+
+    for (const spec of cliTools) {
+      assert.equal(preMatcher.test(spec.tool), true, `hooks.json PreToolUse matcher should match ${spec.tool}`);
+      assert.equal(postMatcher.test(spec.tool), true, `hooks.json PostToolUse matcher should match ${spec.tool}`);
+    }
+
+    const ownerId = 'conv-v3-lock-owner';
+    const cliId = 'conv-v3-cli-editor';
+    const cliPluginData = path.join(createTempDir('v3-fake-cli-home-'), '.gemini', 'antigravity-cli', 'plugin_data', 'session-sync');
+
+    await runHook('SessionStart', { conversationId: ownerId, workspacePaths: [ws], cwd: ws }, dataDir);
+    await runHook(
+      'SessionStart',
+      { conversationId: cliId, workspacePaths: [ws], cwd: ws },
+      dataDir,
+      { PLUGIN_DATA: cliPluginData }
+    );
+
+    const store = openStore(dataDir);
+    let lockIds = [];
+    try {
+      const acq = store.acquireFileLocks({
+        conversationId: ownerId,
+        workspace: ws,
+        paths: cliTools.map((t) => t.relPath),
+        mode: 'exclusive',
+        ttlSec: 300,
+        reason: 'CLI 锁拦截测试',
+      });
+      assert.equal(acq.ok, true);
+      assert.equal(acq.acquired.length, 5);
+      lockIds = acq.acquired.map((l) => l.lockId);
+    } finally {
+      store.close();
+    }
+
+    // 1. PreToolUse exclusive lock blocking across all 5 CLI tools & path arg keys
+    for (const spec of cliTools) {
+      const absTarget = path.join(ws, spec.relPath);
+      const denied = await runHook(
+        'PreToolUse',
+        {
+          conversationId: cliId,
+          workspacePaths: [ws],
+          cwd: ws,
+          toolCall: { name: spec.tool, args: { [spec.argKey]: absTarget } },
+        },
+        dataDir,
+        { PLUGIN_DATA: cliPluginData }
+      );
+      assert.equal(denied.json.decision, 'deny', `${spec.tool} (${spec.argKey}) should be blocked by exclusive lock`);
+      assert.ok(denied.json.reason.includes('[SessionSync 文件锁拦截]'));
+      assert.ok(denied.json.reason.includes(spec.relPath));
+    }
+
+    // Release locks -> PreToolUse allows and PostToolUse tracks all 5 edited files
+    const storeRel = openStore(dataDir);
+    try {
+      for (const lockId of lockIds) {
+        assert.equal(storeRel.releaseFileLocks({ conversationId: ownerId, lockId }).releasedCount, 1);
+      }
+    } finally {
+      storeRel.close();
+    }
+
+    for (const spec of cliTools) {
+      const absTarget = path.join(ws, spec.relPath);
+      const allowed = await runHook(
+        'PreToolUse',
+        {
+          conversationId: cliId,
+          workspacePaths: [ws],
+          cwd: ws,
+          toolCall: { name: spec.tool, args: { [spec.argKey]: absTarget } },
+        },
+        dataDir,
+        { PLUGIN_DATA: cliPluginData }
+      );
+      assert.deepStrictEqual(allowed.json, { decision: 'allow' });
+
+      const post = await runHook(
+        'PostToolUse',
+        {
+          conversationId: cliId,
+          workspacePaths: [ws],
+          cwd: ws,
+          toolCall: { name: spec.tool, args: { [spec.argKey]: absTarget } },
+        },
+        dataDir,
+        { PLUGIN_DATA: cliPluginData }
+      );
+      assert.deepStrictEqual(post.json, {});
+    }
+
+    const storeCheck = openStore(dataDir);
+    try {
+      const cliSess = storeCheck.getSession(cliId);
+      assert.ok(cliSess);
+      for (const spec of cliTools) {
+        assert.ok(
+          cliSess.lastEditedFiles.includes(spec.relPath),
+          `lastEditedFiles should track ${spec.relPath}, got ${JSON.stringify(cliSess.lastEditedFiles)}`
+        );
+      }
+      const wsChannel = cliSess.defaultChannel;
+      const peerFeed = storeCheck.readMessages({
+        conversationId: ownerId,
+        channel: wsChannel,
+        limit: 20,
+        markRead: false,
+      });
+      const editBodies = peerFeed.messages.filter((m) => m.kind === 'file_edit').map((m) => m.body);
+      for (const spec of cliTools) {
+        assert.ok(
+          editBodies.some((b) => b.includes(spec.relPath)),
+          `file_edit broadcast should include ${spec.relPath}`
+        );
+      }
+    } finally {
+      storeCheck.close();
+    }
+  });
+
+  it('detects runtime=cli & cliAutoWake=true via PLUGIN_DATA, preserves explicit cliAutoWake=false across hooks, and honors INIT_ALIAS/INIT_CHANNEL', async () => {
+    const dataDir = createTempDir('v3-cli-detect-');
+    const ws = path.join(createTempDir('v3-cli-detect-ws-'), 'CliDetectRepo');
+    fs.mkdirSync(ws, { recursive: true });
+    const fakeHome = createTempDir('v3-cli-home-');
+    const cliPluginData = path.join(fakeHome, '.gemini', 'antigravity-cli', 'plugin_data', 'session-sync');
+
+    const sessCli = 'conv-v3-detect-cli';
+    const startRes = await runHook(
+      'SessionStart',
+      { conversationId: sessCli, workspacePaths: [ws], cwd: ws, modelName: 'gemini-cli' },
+      dataDir,
+      {
+        PLUGIN_DATA: cliPluginData,
+        SESSION_SYNC_INIT_ALIAS: 'ExtTerminalCLI',
+        SESSION_SYNC_INIT_CHANNEL: 'grp:cli-squad',
+      }
+    );
+    const startMsg = assertStrictInjectSteps(startRes.json, 'CLI SessionStart');
+    assert.ok(startMsg.includes('alias=ExtTerminalCLI'));
+    assert.ok(startMsg.includes('grp:cli-squad'));
+
+    // Stop transitions CLI session with autoWake=true to cli_ready (online)
+    const stop1 = await runHook(
+      'Stop',
+      { conversationId: sessCli, workspacePaths: [ws], cwd: ws, terminationReason: 'NO_TOOL_CALL' },
+      dataDir,
+      { PLUGIN_DATA: cliPluginData }
+    );
+    assert.deepStrictEqual(stop1.json, {});
+
+    const store1 = openStore(dataDir);
+    try {
+      const snap1 = store1.getDashboardSnapshot({});
+      const found1 = snap1.sessions.find((s) => s.conversationId === sessCli);
+      assert.ok(found1);
+      assert.equal(found1.runtime, 'cli');
+      assert.equal(found1.alias, 'ExtTerminalCLI');
+      assert.ok(found1.channels.includes('grp:cli-squad'));
+      assert.equal(found1.cliAutoWake, true);
+      assert.equal(found1.runState, 'cli_ready');
+      assert.equal(found1.status, 'online');
+      assert.equal(found1.isCliReady, true);
+
+      // User explicitly disables autoWake
+      const updated = store1.configureCliSession({ conversationId: sessCli, autoWake: false });
+      assert.equal(updated.cliAutoWake, false);
+    } finally {
+      store1.close();
+    }
+
+    // Subsequent SessionStart, PreInvocation, PreToolUse, and Stop hooks with antigravity-cli PLUGIN_DATA
+    // MUST preserve explicit cliAutoWake: false and keep alias intact
+    await runHook(
+      'SessionStart',
+      { conversationId: sessCli, workspacePaths: [ws], cwd: ws },
+      dataDir,
+      { PLUGIN_DATA: cliPluginData }
+    );
+    await runHook(
+      'PreInvocation',
+      { conversationId: sessCli, workspacePaths: [ws], cwd: ws, invocationNum: 1, lastUserInput: 'check' },
+      dataDir,
+      { PLUGIN_DATA: cliPluginData }
+    );
+    await runHook(
+      'PreToolUse',
+      {
+        conversationId: sessCli,
+        workspacePaths: [ws],
+        cwd: ws,
+        toolCall: { name: 'write_to_file', args: { TargetFile: path.join(ws, 'notes.md') } },
+      },
+      dataDir,
+      { PLUGIN_DATA: cliPluginData }
+    );
+    await runHook(
+      'Stop',
+      { conversationId: sessCli, workspacePaths: [ws], cwd: ws, terminationReason: 'NO_TOOL_CALL' },
+      dataDir,
+      { PLUGIN_DATA: cliPluginData }
+    );
+
+    const store2 = openStore(dataDir);
+    try {
+      const snap2 = store2.getDashboardSnapshot({});
+      const found2 = snap2.sessions.find((s) => s.conversationId === sessCli);
+      assert.ok(found2);
+      assert.equal(found2.runtime, 'cli');
+      assert.equal(found2.alias, 'ExtTerminalCLI');
+      assert.equal(found2.cliAutoWake, false, 'explicit cliAutoWake=false must never be overwritten by hooks');
+      assert.equal(found2.runState, 'idle');
+      assert.equal(found2.isCliReady, false);
+    } finally {
+      store2.close();
+    }
+  });
+});
+
+function createMockAgyFixture({ config }) {
+  const mockDir = createTempDir('v3-mock-agy-');
+  const mockScript = path.join(mockDir, 'mock-agy.mjs');
+  const configPath = path.join(mockDir, 'mock-config.json');
+  const logPath = path.join(mockDir, 'invocations.ndjson');
+  const statePath = path.join(mockDir, 'counters.json');
+  fs.writeFileSync(configPath, JSON.stringify({ ...config, logPath, statePath }, null, 2), 'utf8');
+
+  const storeUrl = new URL(`file:///${STORE_MODULE.replace(/\\/g, '/')}`).href;
+  const cliRunnerUrl = new URL(`file:///${CLI_RUNNER_MODULE.replace(/\\/g, '/')}`).href;
+
+  const source = `
+import fs from 'node:fs';
+import { setTimeout as delay } from 'node:timers/promises';
+import { openStore } from ${JSON.stringify(storeUrl)};
+import { dispatchAutoWakeForMessage } from ${JSON.stringify(cliRunnerUrl)};
+
+const cfg = JSON.parse(fs.readFileSync(${JSON.stringify(configPath)}, 'utf8'));
+
+function parseArgs(argv) {
+  let resumeId = '';
+  let prompt = '';
+  let model = '';
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '-r' && argv[i + 1]) { resumeId = argv[++i]; continue; }
+    if (a === '-p' && argv[i + 1]) { prompt = argv[++i]; continue; }
+    if (a === '--model' && argv[i + 1]) { model = argv[++i]; continue; }
+  }
+  return { resumeId, prompt, model };
+}
+
+function nextCounter(key) {
+  let counters = {};
+  try {
+    if (fs.existsSync(cfg.statePath)) {
+      counters = JSON.parse(fs.readFileSync(cfg.statePath, 'utf8'));
+    }
+  } catch {}
+  const val = Number(counters[key] || 0) + 1;
+  counters[key] = val;
+  fs.writeFileSync(cfg.statePath, JSON.stringify(counters), 'utf8');
+  return val;
+}
+
+async function main() {
+  const args = process.argv.slice(2);
+  if (args[0] === 'models') {
+    process.stdout.write('mock-model-fast\\tMock Model Fast\\nmock-model-pro\\tMock Model Pro\\n');
+    return;
+  }
+
+  const { resumeId, prompt, model } = parseArgs(args);
+  fs.appendFileSync(cfg.logPath, JSON.stringify({
+    pid: process.pid,
+    ppid: process.ppid,
+    mode: resumeId ? 'wake' : 'spawn',
+    resumeId,
+    prompt,
+    model,
+    argv: args,
+    runtimeEnv: process.env.SESSION_SYNC_RUNTIME || '',
+    cliManagedEnv: process.env.SESSION_SYNC_CLI_MANAGED || '',
+    ts: Date.now(),
+  }) + '\\n', 'utf8');
+
+  let rule = null;
+  if (resumeId && cfg.wakes && cfg.wakes[resumeId]) {
+    rule = cfg.wakes[resumeId];
+  } else if (!resumeId && cfg.spawns) {
+    for (const [alias, spec] of Object.entries(cfg.spawns)) {
+      if (prompt.includes('「' + alias + '」')) {
+        rule = spec;
+        break;
+      }
+    }
+  }
+
+  const cid = resumeId || (rule && rule.cid) || 'conv-mock-default';
+  process.stdout.write(JSON.stringify({ event: 'init', conversation_id: cid }) + '\\n');
+  await delay(60);
+
+  if (rule && rule.slowMs > 0) {
+    process.stdout.write(JSON.stringify({
+      event: 'step_update',
+      step_update: {
+        conversation_id: cid,
+        step_type: 'tool',
+        state: 'ACTIVE',
+        tool_name: 'slow_background_op',
+        tool_info: { parameters: { waitMs: rule.slowMs } },
+      },
+    }) + '\\n');
+    if (rule.slowPidFile) {
+      fs.writeFileSync(rule.slowPidFile, JSON.stringify({ mockPid: process.pid, workerPid: process.ppid }), 'utf8');
+    }
+    const keepAlive = setInterval(() => {}, 500);
+    await delay(rule.slowMs);
+    clearInterval(keepAlive);
+  }
+
+  const toolName = resumeId ? 'mcp_session-sync_bus_sync_read' : 'read_file';
+  process.stdout.write(JSON.stringify({
+    event: 'step_update',
+    step_update: {
+      conversation_id: cid,
+      step_type: 'tool',
+      state: 'ACTIVE',
+      tool_name: toolName,
+      tool_info: { parameters: { mode: resumeId ? 'wake' : 'spawn' } },
+    },
+  }) + '\\n');
+  await delay(15);
+  process.stdout.write(JSON.stringify({
+    event: 'step_update',
+    step_update: {
+      conversation_id: cid,
+      step_type: 'tool',
+      state: 'DONE',
+      duration_seconds: 0.02,
+      tool_name: toolName,
+      tool_info: { output: 'ok' },
+    },
+  }) + '\\n');
+
+  let finalResponse = (rule && rule.replyText) || 'MOCK_DEFAULT_REPLY';
+  const isHumanRecovery = prompt.includes('HUMAN_RESUME_AFTER_GUARD');
+  const shouldPing = Boolean(
+    rule &&
+    rule.pingTarget &&
+    !isHumanRecovery &&
+    (!rule.pingOn || prompt.includes(rule.pingOn) || prompt.includes('hop #'))
+  );
+  if (shouldPing) {
+    const seqNum = nextCounter(cid);
+    if (seqNum <= (rule.maxSends || 15)) {
+      process.stdout.write(JSON.stringify({
+        event: 'step_update',
+        step_update: {
+          conversation_id: cid,
+          step_type: 'tool',
+          state: 'ACTIVE',
+          tool_name: 'mcp_session-sync_bus_sync_publish',
+          tool_info: { parameters: { to: rule.pingTarget } },
+        },
+      }) + '\\n');
+      const store = openStore(process.env.SESSION_SYNC_DATA_DIR);
+      try {
+        const pub = store.publishMessage({
+          conversationId: cid,
+          channel: rule.channel || undefined,
+          body: '@' + rule.pingTarget + ' hop #' + seqNum,
+          to: rule.pingTarget,
+          kind: 'msg',
+        });
+        dispatchAutoWakeForMessage({ store, message: pub });
+      } finally {
+        store.close();
+      }
+      process.stdout.write(JSON.stringify({
+        event: 'step_update',
+        step_update: {
+          conversation_id: cid,
+          step_type: 'tool',
+          state: 'DONE',
+          duration_seconds: 0.02,
+          tool_name: 'mcp_session-sync_bus_sync_publish',
+          tool_info: { output: 'published' },
+        },
+      }) + '\\n');
+    }
+  } else if (isHumanRecovery) {
+    finalResponse = 'HUMAN_RESUME_ACK';
+  }
+
+  process.stdout.write(JSON.stringify({
+    event: 'step_update',
+    step_update: {
+      conversation_id: cid,
+      step_type: 'agent_response',
+      text_delta: finalResponse,
+    },
+  }) + '\\n');
+
+  process.stdout.write(JSON.stringify({
+    event: 'result',
+    result: {
+      status: 'SUCCESS',
+      conversation_id: cid,
+      response: finalResponse,
+      duration_seconds: 0.12,
+      usage: { total_tokens: 42 },
+    },
+  }) + '\\n');
+}
+
+void main();
+`;
+  fs.writeFileSync(mockScript, source, 'utf8');
+  return { mockDir, mockScript, logPath };
+}
+
+function readMockInvocations(logPath) {
+  if (!fs.existsSync(logPath)) return [];
+  return fs
+    .readFileSync(logPath, 'utf8')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .map((l) => JSON.parse(l));
+}
+
+describe('v3.0 Mock agy CLI Detached Worker & Auto-Wake Suite', () => {
+  it('supports cli.mjs spawn -> NDJSON stream -> cli_ready -> cli.mjs send auto-wake (-r <id>) -> delivered cursor + cli_events + auto-reply fallback', async () => {
+    const dataDir = createTempDir('v3-mock-spawn-');
+    const ws = path.join(createTempDir('v3-mock-spawn-ws-'), 'SpawnWakeRepo');
+    fs.mkdirSync(ws, { recursive: true });
+    const wsChan = deriveDefaultChannel(ws, ws);
+    const cidAlpha = 'conv-mock-alpha-1001';
+
+    const { mockScript, logPath } = createMockAgyFixture({
+      config: {
+        spawns: {
+          WorkerAlpha: {
+            cid: cidAlpha,
+            replyText: 'SPAWN_FALLBACK_DONE',
+          },
+        },
+        wakes: {
+          [cidAlpha]: {
+            replyText: 'AUTO_FALLBACK_WAKE_REPLY',
+          },
+        },
+      },
+    });
+    const extraEnv = { SESSION_SYNC_AGY_BIN: mockScript };
+
+    const spawnRes = await runCli(
+      [
+        'spawn',
+        '--alias',
+        'WorkerAlpha',
+        '--cwd',
+        ws,
+        '--channel',
+        wsChan,
+        '--model',
+        'mock-model-fast',
+        '--prompt',
+        'Initial boot task',
+      ],
+      dataDir,
+      extraEnv
+    );
+    assert.equal(spawnRes.ok, true);
+    if (spawnRes.workerPid > 0) activeWorkerPids.add(spawnRes.workerPid);
+
+    const readyRow = await waitForCondition(
+      async () => {
+        const ps = await runCli(['ps'], dataDir, extraEnv);
+        const sess = ps.sessions.find((s) => s.conversationId === cidAlpha);
+        if (sess && sess.runState === 'cli_ready' && sess.activePid === 0 && ps.activeCliJobs.length === 0) {
+          return sess;
+        }
+        return null;
+      },
+      { timeoutMs: 8000, intervalMs: 80, label: 'WorkerAlpha spawn -> cli_ready' }
+    );
+    assert.equal(readyRow.alias, 'WorkerAlpha');
+    assert.equal(readyRow.runtime, 'cli');
+    assert.equal(readyRow.cliManaged, true);
+    assert.equal(readyRow.cliAutoWake, true);
+
+    const spawnLogs = await runCli(['logs', 'WorkerAlpha'], dataDir, extraEnv);
+    const spawnKinds = spawnLogs.events.map((e) => e.kind);
+    assert.ok(spawnKinds.includes('init'));
+    assert.ok(spawnKinds.includes('tool_start'));
+    assert.ok(spawnKinds.includes('tool_done'));
+    assert.ok(spawnKinds.includes('result'));
+
+    // Auto-reply fallback published SPAWN_FALLBACK_DONE when mock omitted sync_publish
+    const storeBeforeWake = openStore(dataDir);
+    try {
+      const snap = storeBeforeWake.getDashboardSnapshot({ channel: wsChan });
+      assert.ok(snap.messages.some((m) => m.senderId === cidAlpha && m.body === 'SPAWN_FALLBACK_DONE'));
+    } finally {
+      storeBeforeWake.close();
+    }
+
+    // Human send without explicit --channel routes to WorkerAlpha's channel without polluting sessions
+    const sendRes = await runCli(
+      [
+        'send',
+        '--from',
+        'human-ui',
+        '--alias',
+        '人工调度',
+        '--to',
+        'WorkerAlpha',
+        '--priority',
+        'urgent',
+        '--message',
+        'WAKE_UP_ALPHA',
+      ],
+      dataDir,
+      extraEnv
+    );
+    assert.equal(sendRes.senderId, 'human-ui');
+    assert.equal(sendRes.channel, wsChan);
+    assert.deepStrictEqual(sendRes.autoWake.wokenIds, [cidAlpha]);
+
+    // Wait for detached wake (-r cidAlpha) to complete and return to cli_ready
+    await waitForCondition(
+      async () => {
+        const ps = await runCli(['ps'], dataDir, extraEnv);
+        const sess = ps.sessions.find((s) => s.conversationId === cidAlpha);
+        const logs = await runCli(['logs', cidAlpha], dataDir, extraEnv);
+        const hasWakeInit = logs.events.some((e) => e.kind === 'wake_init');
+        const hasWakeReply = logs.events.some((e) => e.kind === 'result' && e.detail === 'AUTO_FALLBACK_WAKE_REPLY');
+        if (sess && sess.runState === 'cli_ready' && sess.activePid === 0 && hasWakeInit && hasWakeReply) {
+          return true;
+        }
+        return false;
+      },
+      { timeoutMs: 8000, intervalMs: 80, label: 'WorkerAlpha auto-wake completion' }
+    );
+
+    const invocations = readMockInvocations(logPath);
+    assert.equal(invocations.length, 2);
+    assert.equal(invocations[0].mode, 'spawn');
+    assert.equal(invocations[0].model, 'mock-model-fast');
+    assert.equal(invocations[1].mode, 'wake');
+    assert.equal(invocations[1].resumeId, cidAlpha);
+    assert.ok(invocations[1].prompt.includes('WAKE_UP_ALPHA'));
+
+    const storeAfterWake = openStore(dataDir);
+    try {
+      const snap = storeAfterWake.getDashboardSnapshot({ channel: wsChan });
+      assert.equal(snap.sessions.some((s) => s.conversationId === 'human-ui'), false, 'zero human-ui session pollution');
+      const humanMsg = snap.messages.find((m) => m.seq === sendRes.seq);
+      assert.ok(humanMsg);
+      assert.equal(humanMsg.delivery.state, 'delivered', 'wake onInit must advance cursor to delivered');
+      const fallbackReply = snap.messages.find(
+        (m) => m.senderId === cidAlpha && m.body === 'AUTO_FALLBACK_WAKE_REPLY'
+      );
+      assert.ok(fallbackReply, 'auto-reply fallback must publish final result when mock omits sync_publish');
+    } finally {
+      storeAfterWake.close();
+    }
+  });
+
+  it('chains peer @mention wakeups (WorkerA -> WorkerB), enforces 6-hop loop guard on hop 7, and recovers on human instruction', async () => {
+    const dataDir = createTempDir('v3-mock-chain-');
+    const ws = path.join(createTempDir('v3-mock-chain-ws-'), 'ChainGuardRepo');
+    fs.mkdirSync(ws, { recursive: true });
+    const wsChan = deriveDefaultChannel(ws, ws);
+    const cidA = 'conv-mock-chain-a';
+    const cidB = 'conv-mock-chain-b';
+
+    const { mockScript, logPath } = createMockAgyFixture({
+      config: {
+        spawns: {
+          WorkerA: { cid: cidA, replyText: 'WORKER_A_READY' },
+          WorkerB: { cid: cidB, replyText: 'WORKER_B_READY' },
+        },
+        wakes: {
+          [cidA]: { pingTarget: 'WorkerB', pingOn: 'START_PINGPONG', channel: wsChan, replyText: 'A_PING_SENT' },
+          [cidB]: { pingTarget: 'WorkerA', pingOn: 'START_PINGPONG', channel: wsChan, replyText: 'B_PONG_SENT' },
+        },
+      },
+    });
+    const extraEnv = { SESSION_SYNC_AGY_BIN: mockScript };
+
+    const spawnA = await runCli(
+      ['spawn', '--alias', 'WorkerA', '--cwd', ws, '--channel', wsChan, '--prompt', 'Boot A'],
+      dataDir,
+      extraEnv
+    );
+    if (spawnA.workerPid > 0) activeWorkerPids.add(spawnA.workerPid);
+
+    await waitForCondition(
+      async () => {
+        const ps = await runCli(['ps'], dataDir, extraEnv);
+        const sA = ps.sessions.find((s) => s.conversationId === cidA);
+        return Boolean(sA && sA.runState === 'cli_ready' && sA.activePid === 0 && ps.activeCliJobs.length === 0);
+      },
+      { timeoutMs: 8000, intervalMs: 80, label: 'WorkerA ready' }
+    );
+
+    const spawnB = await runCli(
+      ['spawn', '--alias', 'WorkerB', '--cwd', ws, '--channel', wsChan, '--prompt', 'Boot B'],
+      dataDir,
+      extraEnv
+    );
+    if (spawnB.workerPid > 0) activeWorkerPids.add(spawnB.workerPid);
+
+    await waitForCondition(
+      async () => {
+        const ps = await runCli(['ps'], dataDir, extraEnv);
+        const sA = ps.sessions.find((s) => s.conversationId === cidA);
+        const sB = ps.sessions.find((s) => s.conversationId === cidB);
+        return Boolean(
+          sA && sB &&
+          sA.runState === 'cli_ready' && sA.activePid === 0 &&
+          sB.runState === 'cli_ready' && sB.activePid === 0 &&
+          ps.activeCliJobs.length === 0
+        );
+      },
+      { timeoutMs: 8000, intervalMs: 80, label: 'WorkerA & WorkerB ready' }
+    );
+
+    // Kick off chained peer @mention ping-pong from human
+    const kickoff = await runCli(
+      [
+        'send',
+        '--from',
+        'human-ui',
+        '--alias',
+        '人工调度',
+        '--channel',
+        wsChan,
+        '--to',
+        'WorkerA',
+        '--priority',
+        'urgent',
+        '--message',
+        'START_PINGPONG',
+      ],
+      dataDir,
+      extraEnv
+    );
+    assert.deepStrictEqual(kickoff.autoWake.wokenIds, [cidA]);
+
+    // Wait until loop guard trips on hop 7 and both workers settle idle (cli_ready)
+    await waitForCondition(
+      async () => {
+        const status = await runCli(['status'], dataDir, extraEnv);
+        const ps = await runCli(['ps'], dataDir, extraEnv);
+        const sA = ps.sessions.find((s) => s.conversationId === cidA);
+        const sB = ps.sessions.find((s) => s.conversationId === cidB);
+        const guardMsg = (status.recentMessages || []).find(
+          (m) => m.kind === 'status' && m.body.includes('⏸ 自动协同已连续往返 6 轮')
+        );
+        if (
+          guardMsg &&
+          sA && sA.runState === 'cli_ready' && sA.activePid === 0 &&
+          sB && sB.runState === 'cli_ready' && sB.activePid === 0
+        ) {
+          return guardMsg;
+        }
+        return null;
+      },
+      { timeoutMs: 14000, intervalMs: 100, label: '6-hop loop guard throttling' }
+    );
+
+    const invocationsBeforeResume = readMockInvocations(logPath);
+    const wakeCallsA = invocationsBeforeResume.filter((x) => x.mode === 'wake' && x.resumeId === cidA);
+    const wakeCallsB = invocationsBeforeResume.filter((x) => x.mode === 'wake' && x.resumeId === cidB);
+    assert.equal(
+      wakeCallsA.length,
+      7,
+      `WorkerA wakes 1 (human) + 6 (hops from B); B wakes=${wakeCallsB.length}; A prompts=${JSON.stringify(wakeCallsA.map((w) => w.prompt))}`
+    );
+    assert.equal(wakeCallsB.length, 6, 'WorkerB must be throttled on hop 7 and only wake 6 times');
+
+    const storeCheck = openStore(dataDir);
+    try {
+      const sB = storeCheck.getSession(cidB);
+      assert.equal(sB.cliChainDepth, 7);
+    } finally {
+      storeCheck.close();
+    }
+
+    // Human instruction resets loop guard and resumes WorkerB cleanly
+    const resumeSend = await runCli(
+      [
+        'send',
+        '--from',
+        'human-ui',
+        '--alias',
+        '人工调度',
+        '--channel',
+        wsChan,
+        '--to',
+        'WorkerB',
+        '--priority',
+        'urgent',
+        '--message',
+        'HUMAN_RESUME_AFTER_GUARD',
+      ],
+      dataDir,
+      extraEnv
+    );
+    assert.deepStrictEqual(resumeSend.autoWake.wokenIds, [cidB]);
+
+    await waitForCondition(
+      async () => {
+        const logsB = await runCli(['logs', cidB], dataDir, extraEnv);
+        const ps = await runCli(['ps'], dataDir, extraEnv);
+        const sB = ps.sessions.find((s) => s.conversationId === cidB);
+        const hasAck = logsB.events.some((e) => e.kind === 'result' && e.detail === 'HUMAN_RESUME_ACK');
+        return Boolean(hasAck && sB && sB.runState === 'cli_ready' && sB.activePid === 0);
+      },
+      { timeoutMs: 8000, intervalMs: 80, label: 'human resume after 6-hop guard' }
+    );
+
+    const storeRecovered = openStore(dataDir);
+    try {
+      const sB = storeRecovered.getSession(cidB);
+      assert.equal(sB.cliChainDepth, 0, 'human message must reset cliChainDepth to 0');
+    } finally {
+      storeRecovered.close();
+    }
+  });
+
+  it('cli.mjs stop cleanly terminates an active slow mock turn with 0 leaked worker PIDs and allows subsequent wakeup', async () => {
+    const dataDir = createTempDir('v3-mock-stop-');
+    const ws = path.join(createTempDir('v3-mock-stop-ws-'), 'StopSlowRepo');
+    fs.mkdirSync(ws, { recursive: true });
+    const wsChan = deriveDefaultChannel(ws, ws);
+    const cidSlow = 'conv-mock-slow-stop';
+    const slowPidFile = path.join(createTempDir('v3-mock-pid-'), 'slow-pid.json');
+
+    const { mockScript } = createMockAgyFixture({
+      config: {
+        spawns: {
+          SlowWorker: {
+            cid: cidSlow,
+            slowMs: 30000,
+            slowPidFile,
+            replyText: 'SHOULD_NOT_FINISH',
+          },
+        },
+        wakes: {
+          [cidSlow]: {
+            replyText: 'RECOVERED_AFTER_STOP',
+          },
+        },
+      },
+    });
+    const extraEnv = { SESSION_SYNC_AGY_BIN: mockScript };
+
+    const spawnRes = await runCli(
+      ['spawn', '--alias', 'SlowWorker', '--cwd', ws, '--channel', wsChan, '--prompt', '[SLOW_TURN] wait 30s'],
+      dataDir,
+      extraEnv
+    );
+    assert.equal(spawnRes.ok, true);
+    if (spawnRes.workerPid > 0) activeWorkerPids.add(spawnRes.workerPid);
+
+    const activeState = await waitForCondition(
+      async () => {
+        if (!fs.existsSync(slowPidFile)) return null;
+        const pidInfo = JSON.parse(fs.readFileSync(slowPidFile, 'utf8'));
+        const ps = await runCli(['ps'], dataDir, extraEnv);
+        const sess = ps.sessions.find((s) => s.conversationId === cidSlow);
+        if (sess && sess.runState === 'running' && sess.activePid > 0 && isPidAlive(pidInfo.mockPid)) {
+          return { sess, pidInfo };
+        }
+        return null;
+      },
+      { timeoutMs: 8000, intervalMs: 80, label: 'SlowWorker running with live mock PID' }
+    );
+
+    const { workerPid, mockPid } = activeState.pidInfo;
+    activeWorkerPids.add(workerPid);
+    activeWorkerPids.add(mockPid);
+    assert.equal(activeState.sess.activePid, workerPid);
+    assert.equal(isPidAlive(workerPid), true);
+    assert.equal(isPidAlive(mockPid), true);
+
+    const stopRes = await runCli(['stop', 'SlowWorker'], dataDir, extraEnv);
+    assert.equal(stopRes.ok, true);
+    assert.equal(stopRes.pid, workerPid);
+
+    await waitForCondition(
+      async () => !isPidAlive(workerPid) && !isPidAlive(mockPid),
+      { timeoutMs: 4000, intervalMs: 50, label: 'workerPid & mockPid termination' }
+    );
+    activeWorkerPids.delete(workerPid);
+    activeWorkerPids.delete(mockPid);
+
+    const psAfterStop = await runCli(['ps'], dataDir, extraEnv);
+    const stoppedSess = psAfterStop.sessions.find((s) => s.conversationId === cidSlow);
+    assert.ok(stoppedSess);
+    assert.equal(stoppedSess.activePid, 0);
+    assert.equal(stoppedSess.runState, 'cli_ready');
+    assert.equal(stoppedSess.lastStep, '⏹ 已手动停止执行');
+    assert.equal(psAfterStop.activeCliJobs.length, 0);
+
+    const logsAfterStop = await runCli(['logs', 'SlowWorker'], dataDir, extraEnv);
+    assert.ok(logsAfterStop.events.some((e) => e.kind === 'stopped' && e.summary.includes('⏹ 已手动停止执行')));
+
+    // Confirm stopped worker remains wakeable by subsequent instructions
+    const wakeAfterStop = await runCli(
+      [
+        'send',
+        '--from',
+        'human-ui',
+        '--alias',
+        '人工调度',
+        '--to',
+        'SlowWorker',
+        '--priority',
+        'urgent',
+        '--message',
+        'AFTER_STOP_WAKE',
+      ],
+      dataDir,
+      extraEnv
+    );
+    assert.deepStrictEqual(wakeAfterStop.autoWake.wokenIds, [cidSlow]);
+
+    await waitForCondition(
+      async () => {
+        const ps = await runCli(['ps'], dataDir, extraEnv);
+        const sess = ps.sessions.find((s) => s.conversationId === cidSlow);
+        const logs = await runCli(['logs', cidSlow], dataDir, extraEnv);
+        const recovered = logs.events.some((e) => e.kind === 'result' && e.detail === 'RECOVERED_AFTER_STOP');
+        return Boolean(recovered && sess && sess.runState === 'cli_ready' && sess.activePid === 0);
+      },
+      { timeoutMs: 8000, intervalMs: 80, label: 'SlowWorker recovery after stop' }
+    );
   });
 });
 

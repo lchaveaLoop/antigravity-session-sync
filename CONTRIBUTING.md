@@ -12,19 +12,20 @@ Thank you for contributing to **Session Sync**! This repository builds a zero-ru
 
 ```text
 agy-multiSession/
-├── plugin.json                 # Antigravity plugin manifest (version 2.0.0)
+├── plugin.json                 # Antigravity plugin manifest (version 3.0.0)
 ├── mcp_config.json             # MCP server declaration (10 eager sync_* tools)
-├── hooks.json                  # 5 lifecycle hook matchers & commands
+├── hooks.json                  # 5 lifecycle hook matchers (Desktop + agy CLI edit tools)
 ├── package.json                # Dev-only build/test/install scripts (NOT shipped)
 ├── lib/
-│   ├── store.mjs               # SQLite WAL engine, FTS5 trigram, locks, acks, tasks, playbooks, prefs, git ctx
+│   ├── store.mjs               # SQLite WAL engine, FTS5, locks, acks, tasks, playbooks, cli_jobs/events, git ctx
+│   ├── cli-runner.mjs          # agy CLI detection, detached spawn/auto-wake (6-hop guard), stream-json parser
 │   └── mcp-stdio.mjs           # Zero-dep JSON-RPC stdio server (NDJSON + Content-Length)
 ├── scripts/
-│   ├── mcp-server.mjs          # 10 agent tools + sync_dashboard + 19 app_* tools (30 total)
-│   ├── hook.mjs                # SessionStart / PreInvocation / PreToolUse / PostToolUse / Stop
-│   ├── cli.mjs                 # Diagnostics, send, clear-channel, watch, search, locks, tasks
+│   ├── mcp-server.mjs          # 10 agent tools + sync_dashboard + 26 app_* tools (37 total)
+│   ├── hook.mjs                # SessionStart / PreInvocation / PreToolUse / PostToolUse / Stop (Desktop + CLI)
+│   ├── cli.mjs                 # spawn, ps, logs, stop, run, send, clear-channel, watch, status, search, locks, tasks
 │   ├── build-ui.mjs            # Dev-only esbuild bundler -> dist/dashboard.html
-│   └── install.mjs             # Dev-only deterministic 12-file runtime plugin installer
+│   └── install.mjs             # Dev-only deterministic 13-file runtime plugin installer
 ├── rules/AGENTS.md             # Always-on session collaboration rules
 ├── skills/session-sync/        # Skill documentation (SKILL.md)
 ├── ui/                         # Dev-only MCP App source (template.html, styles.css, app.js)
@@ -56,7 +57,7 @@ node --no-warnings --test test/ui-e2e.test.mjs
 # 5. Run the complete test suite
 npm test
 
-# 6. Preview or install the 12 runtime files to %USERPROFILE%\.gemini\config\plugins\session-sync
+# 6. Preview or install the 13 runtime files to %USERPROFILE%\.gemini\config\plugins\session-sync
 npm run install:dry-run
 npm run install:plugin
 ```
@@ -79,7 +80,7 @@ node --no-warnings --test test/ui-e2e.test.mjs
 # 5. Run the complete test suite
 npm test
 
-# 6. Preview or install the 12 runtime files to ~/.gemini/config/plugins/session-sync
+# 6. Preview or install the 13 runtime files to ~/.gemini/config/plugins/session-sync
 npm run install:dry-run
 npm run install:plugin
 ```
@@ -96,8 +97,8 @@ npm run install:plugin
 
 ## Runtime Packaging & Isolation Rules
 
-- **Exact 12-file runtime footprint**: `scripts/install.mjs` copies ONLY the `12` runtime files (`plugin.json`, `mcp_config.json`, `hooks.json`, `README.md`, `dist/dashboard.html`, `scripts/mcp-server.mjs`, `scripts/hook.mjs`, `scripts/cli.mjs`, `rules/AGENTS.md`, `skills/session-sync/SKILL.md`, `lib/mcp-stdio.mjs`, `lib/store.mjs`).
+- **Exact 13-file runtime footprint**: `scripts/install.mjs` copies ONLY the `13` runtime files (`plugin.json`, `mcp_config.json`, `hooks.json`, `README.md`, `dist/dashboard.html`, `scripts/mcp-server.mjs`, `scripts/hook.mjs`, `scripts/cli.mjs`, `rules/AGENTS.md`, `skills/session-sync/SKILL.md`, `lib/cli-runner.mjs`, `lib/mcp-stdio.mjs`, `lib/store.mjs`).
 - **Zero runtime `node_modules`**: `lib/` and `scripts/mcp-server.mjs` / `hook.mjs` / `cli.mjs` MUST NOT import any third-party npm packages.
 - **No dev/OSS extras in installed plugin**: Dev and OSS files (`test/`, `ui/`, `node_modules/`, `package.json`, `package-lock.json`, `.gitignore`, `scripts/install.mjs`, `scripts/build-ui.mjs`, `LICENSE`, `CHANGELOG.md`, `CONTRIBUTING.md`, `.github/`, `docs/`) are explicitly excluded and pruned on install.
-- **Never mutate user host config or live DB in tests**: `scripts/install.mjs` never modifies `~/.gemini/config/config.json` or live `plugin_data/session-sync/sync.db`. All automated tests MUST pass an isolated temp `SESSION_SYNC_DATA_DIR`, clean up temporary directories, and leave zero stray Chrome or Node watch/server processes behind.
+- **Never mutate user host config or live DB in tests**: `scripts/install.mjs` never modifies `~/.gemini/config/config.json` or live `plugin_data/session-sync/sync.db` (generated `cli-safe-settings.json` also lives inside `SESSION_SYNC_DATA_DIR`, never in the plugin install folder). All automated tests MUST pass isolated temp `SESSION_SYNC_DATA_DIR`, `SESSION_SYNC_AGY_BIN`, and `SESSION_SYNC_CLI_SUMMARY_DB` overrides, clean up temporary directories, and leave zero stray Chrome or Node watch/worker processes behind.
 - **No tabs in YAML**: Keep `.github/workflows/ci.yml` strictly space-indented (2 spaces).

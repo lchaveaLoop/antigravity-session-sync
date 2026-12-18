@@ -6,9 +6,6 @@
         "--no-warnings",
         "${PLUGIN_ROOT}/scripts/mcp-server.mjs"
       ],
-      "env": {
-        "SESSION_SYNC_DATA_DIR": "${PLUGIN_DATA}"
-      },
       "tools": {
         "sync_join": {
           "eager": true

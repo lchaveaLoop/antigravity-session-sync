@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.0.0] - 2026-12-18
+
+### Added
+
+- **Unified Desktop + `agy` CLI Orchestration & Zero-Watch Auto-Wake (`lib/cli-runner.mjs`, `lib/store.mjs`)**:
+  - Unified Desktop IDE and `agy` CLI conversations onto the single machine-wide SQLite WAL bus (`~/.gemini/antigravity/plugin_data/session-sync/sync.db`) with `cli_jobs` and `cli_events` tables, CLI session fields (`runtime`, `cli_managed`, `cli_auto_wake`, `cli_permission_mode`, `cli_model`, `cli_active_pid`, `cli_last_step`, `cli_chain_depth`, `cli_stop_requested`), and `cli_ready` (`⚡ CLI 就绪`) presence (`CLI_WORKER_LIVE_WINDOW_MS = 15s`).
+  - Added `dispatchAutoWakeForMessage()` and detached `runCliWorker()` (`spawn` / `wake` modes) that automatically resume idle `cliAutoWake` sessions via `agy -r <conversationId> -p <prompt> --output-format stream-json`, drain up to 4 unread rounds, advance cursors on `init`, stream tool/response progress to `cli_events`, auto-publish final responses when `sync_publish` is omitted, and support `safe` (`--mode accept-edits --settings <dataDir>/cli-safe-settings.json`) vs `auto_all` (`--dangerously-skip-permissions --settings ...`) permission modes.
+  - Added a `MAX_AUTO_WAKE_HOPS = 6` (120s window) loop guard (`recordAutoWakeHop`) throttling runaway peer ping-pong loops on hop 7 (`⏸ 自动协同已连续往返 6 轮...`) while resetting immediately on any human message.
+  - Added `detectCliEnvironment()` (probing `agy models` with 10-minute cache and `SESSION_SYNC_AGY_BIN` override) and `discoverLocalCliConversations()` reading `~/.gemini/antigravity-cli/conversation_summaries.db` (overridable via `SESSION_SYNC_CLI_SUMMARY_DB`).
+- **7 App-Only CLI Orchestration Tools (`scripts/mcp-server.mjs`)**:
+  - Added `app_cli_environment`, `app_discover_cli_sessions`, `app_spawn_cli_worker` (1–4 worker squads), `app_import_cli_session`, `app_configure_cli_session`, `app_stop_cli_worker`, and `app_get_cli_logs`, expanding the MCP surface from `30` to **`37` total tools** (`10` eager `sync_*` + `sync_dashboard` + `26` `_meta.ui.visibility: ["app"]` tools).
+  - Wired `dispatchAutoWakeForMessage()` into `sync_publish`, `app_post_message`, `app_apply_playbook`, `app_import_cli_session`, and `cli.mjs send`, and treated `cli_ready` as watchable/deliverable in `computeMessageDelivery()`.
+- **CLI Management Subcommands (`scripts/cli.mjs`)**:
+  - Added `spawn`, `ps`, `logs`, `stop`, and `run` (external terminal wrapper injecting `SESSION_SYNC_DATA_DIR`, `SESSION_SYNC_RUNTIME=cli`, `SESSION_SYNC_INIT_ALIAS`, and `SESSION_SYNC_INIT_CHANNEL`) alongside `send`, `watch`, `status`, `search`, `locks`, `tasks`, and `clear-channel` (**12 user-facing CLI commands**).
+- **v3.0 CLI Workbench UI (`ui/template.html`, `ui/styles.css`, `ui/app.js`, `dist/dashboard.html`)**:
+  - Added topbar `💻 + 新建 CLI` (`#btn-open-cli-spawn`), `📥 接管 CLI` (`#btn-open-cli-import`), session panel `+ CLI` (`#btn-panel-spawn-cli`), updated `#onboarding-card` CTAs, live `activeCliJobs` spawning rows, `💻 CLI` / `🖥 桌面` runtime pills, `⚡ CLI 就绪` / `CLI 执行中` grouping under `🟢 在线与自动响应`, `.session-cli-step` status lines, and CLI session controls (`📺 控制台`, `⏹ 停止`, `⚡ 自动唤醒`/`⚪ 未托管`).
+  - Added `#cli-spawn-modal` (1-click single worker & dual-agent squad presets), `#cli-import-modal` (local CLI discovery, 1-click takeover, external terminal snippets), `#cli-console-modal` (2s live `cli_events` log viewer, permission/auto-wake switches, `agy -r <id>` copy, stop, direct `#cli-console-input`), and `cli_ready` green composer readiness hint without watch-copy noise.
+
+### Changed
+
+- Expanded `hooks.json` and `scripts/hook.mjs` (`PreToolUse` / `PostToolUse`) to enforce exclusive/advisory `file_locks` and file-edit tracking for `agy` CLI native edit tools (`replace_file_content`, `multi_replace_file_content`, `write_to_file`, `sed_file`, `notebook_edit`), detect `SESSION_SYNC_RUNTIME=cli` or `PLUGIN_DATA` (`antigravity-cli`), honor `SESSION_SYNC_INIT_ALIAS` / `SESSION_SYNC_INIT_CHANNEL`, and preserve explicit `cliAutoWake: false` across hook invocations.
+- Updated `scripts/install.mjs` runtime packaging expectations to **`13` runtime files** (adding `lib/cli-runner.mjs`) and bumped version metadata from `2.0.0` to `3.0.0` across `plugin.json`, `package.json`, `package-lock.json`, `scripts/mcp-server.mjs`, `ui/app.js`, `CONTRIBUTING.md`, `rules/AGENTS.md`, `skills/session-sync/SKILL.md`, and `README.md`.
+
 ## [2.0.0] - 2026-12-17
 
 ### Added

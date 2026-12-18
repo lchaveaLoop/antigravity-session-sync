@@ -16,6 +16,45 @@ const TASK_COLUMNS = [
   { status: 'done', label: '已完成' },
 ];
 const ROLE_PRESETS = ['后端开发', '前端界面', '架构审查', '测试验收', '问题排查', '主控协调'];
+const CLI_SQUAD_PRESETS = {
+  single: {
+    label: '👤 单个 CLI 终端',
+    hint: '',
+    workers: null,
+  },
+  dev_review: {
+    label: '⚡ 双人组：开发 + 独立审查',
+    hint: '将同时拉起 2 个 CLI 终端：「后端开发」+「代码审查」（共享同工作区与频道，支持自动互相 @ 唤醒）',
+    workers: [
+      {
+        alias: '后端开发',
+        defaultPrompt: '负责目标需求的核心实现与自测，完成后请通过 sync_publish @代码审查 进行独立交叉审查。',
+        promptPrefix: '负责核心代码实现与自测（完成后请 @代码审查 审查）：',
+      },
+      {
+        alias: '代码审查',
+        defaultPrompt: '负责独立代码审查、边界排查与安全回归检查，等待 @后端开发 完成后自动唤醒审查。',
+        promptPrefix: '负责独立代码审查与边界验证（配合 @后端开发）：',
+      },
+    ],
+  },
+  fe_be: {
+    label: '⚡ 双人组：前端 + 后端联调',
+    hint: '将同时拉起 2 个 CLI 终端：「前端界面」+「后端开发」（自动加入同频道，支持契约对齐与联调互唤）',
+    workers: [
+      {
+        alias: '前端界面',
+        defaultPrompt: '负责前端界面实现与接口联调，开发前请与 @后端开发 对齐接口契约并遵守文件锁规则。',
+        promptPrefix: '负责前端界面实现与接口联调（对齐 @后端开发）：',
+      },
+      {
+        alias: '后端开发',
+        defaultPrompt: '负责后端接口实现与联调支持，请及时向 @前端界面 同步接口字段与错误码契约。',
+        promptPrefix: '负责后端接口实现与联调支持（同步给 @前端界面）：',
+      },
+    ],
+  },
+};
 const QUICK_CHIP_TEMPLATES = {
   progress: {
     text: '请同步当前进度、已完成项以及是否存在阻塞？',
@@ -79,6 +118,20 @@ const state = {
   unreadByTopic: new Map(),
   locks: [],
   tasks: [],
+  activeCliJobs: [],
+  cliEnv: null,
+  cliEnvLoading: false,
+  cliSpawnPreset: 'single',
+  cliImportSessions: [],
+  cliImportLoading: false,
+  cliImportingIds: new Set(),
+  cliConsoleSessionId: null,
+  cliConsoleEvents: [],
+  cliConsoleSession: null,
+  cliConsoleTimer: null,
+  cliConsoleLoading: false,
+  cliConsoleSending: false,
+  cliConsoleConfiguring: false,
   uiPrefs: {
     onboardingDismissed: false,
     collapseFileEdits: true,
@@ -120,6 +173,9 @@ const state = {
   clearConfirmTopicId: null,
   clearInFlight: false,
   stoppingWatchIds: new Set(),
+  stoppingJobIds: new Set(),
+  stoppingCliIds: new Set(),
+  configuringCliIds: new Set(),
   releasingLockIds: new Set(),
   updatingTaskIds: new Set(),
   deletingTaskIds: new Set(),
@@ -136,6 +192,8 @@ const els = {
   summaryBadge: document.getElementById('summary-badge'),
   btnAutoRefresh: document.getElementById('btn-auto-refresh'),
   btnRefresh: document.getElementById('btn-refresh'),
+  btnOpenCliSpawn: document.getElementById('btn-open-cli-spawn'),
+  btnOpenCliImport: document.getElementById('btn-open-cli-import'),
   btnOpenPlaybooks: document.getElementById('btn-open-playbooks'),
   btnOpenGuide: document.getElementById('btn-open-guide'),
   channelTabs: document.getElementById('channel-tabs'),
@@ -145,6 +203,7 @@ const els = {
   statusBanner: document.getElementById('status-banner'),
   sessionsPanel: document.querySelector('.sessions-panel'),
   sessionsCount: document.getElementById('sessions-count'),
+  btnPanelSpawnCli: document.getElementById('btn-panel-spawn-cli'),
   btnHideBlankIdle: document.getElementById('btn-hide-blank-idle'),
   btnOnlineOnly: document.getElementById('btn-online-only'),
   btnToggleSessions: document.getElementById('btn-toggle-sessions'),
@@ -160,10 +219,9 @@ const els = {
   onboardingCard: document.getElementById('onboarding-card'),
   btnDismissOnboarding: document.getElementById('btn-dismiss-onboarding'),
   onboardingLiveDiag: document.getElementById('onboarding-live-diag'),
-  btnOnboardingRename: document.getElementById('btn-onboarding-rename'),
-  btnOnboardingWakeup: document.getElementById('btn-onboarding-wakeup'),
-  btnOnboardingWatchCurrent: document.getElementById('btn-onboarding-watch-current'),
+  btnOnboardingSpawnCli: document.getElementById('btn-onboarding-spawn-cli'),
   btnOnboardingPlaybook: document.getElementById('btn-onboarding-playbook'),
+  btnOnboardingImportCli: document.getElementById('btn-onboarding-import-cli'),
   btnToggleCheatsheet: document.getElementById('btn-toggle-cheatsheet'),
   onboardingCheatsheetBody: document.getElementById('onboarding-cheatsheet-body'),
   channelContextBar: document.getElementById('channel-context-bar'),
@@ -297,6 +355,44 @@ const els = {
   inputLockReason: document.getElementById('input-lock-reason'),
   btnCancelLock: document.getElementById('btn-cancel-lock'),
   btnSubmitLock: document.getElementById('btn-submit-lock'),
+  cliSpawnModal: document.getElementById('cli-spawn-modal'),
+  btnCloseCliSpawnModal: document.getElementById('btn-close-cli-spawn-modal'),
+  cliSpawnEnvStatus: document.getElementById('cli-spawn-env-status'),
+  cliSpawnPresets: document.getElementById('cli-spawn-presets'),
+  cliSpawnSquadHint: document.getElementById('cli-spawn-squad-hint'),
+  cliSpawnRoleChips: document.getElementById('cli-spawn-role-chips'),
+  cliSpawnAlias: document.getElementById('cli-spawn-alias'),
+  cliSpawnCwdChips: document.getElementById('cli-spawn-cwd-chips'),
+  cliSpawnCwd: document.getElementById('cli-spawn-cwd'),
+  cliSpawnChannel: document.getElementById('cli-spawn-channel'),
+  cliSpawnPerm: document.getElementById('cli-spawn-perm'),
+  cliSpawnModel: document.getElementById('cli-spawn-model'),
+  btnRefreshCliEnv: document.getElementById('btn-refresh-cli-env'),
+  cliSpawnPrompt: document.getElementById('cli-spawn-prompt'),
+  btnCancelCliSpawn: document.getElementById('btn-cancel-cli-spawn'),
+  btnSubmitCliSpawn: document.getElementById('btn-submit-cli-spawn'),
+  cliImportModal: document.getElementById('cli-import-modal'),
+  btnRefreshCliImport: document.getElementById('btn-refresh-cli-import'),
+  btnCloseCliImportModal: document.getElementById('btn-close-cli-import-modal'),
+  btnCopyCliCmdNew: document.getElementById('btn-copy-cli-cmd-new'),
+  cliImportResumeExample: document.getElementById('cli-import-resume-example'),
+  btnCopyCliCmdResume: document.getElementById('btn-copy-cli-cmd-resume'),
+  cliImportChannel: document.getElementById('cli-import-channel'),
+  cliImportList: document.getElementById('cli-import-list'),
+  btnDoneCliImport: document.getElementById('btn-done-cli-import'),
+  cliConsoleModal: document.getElementById('cli-console-modal'),
+  cliConsoleTitle: document.getElementById('cli-console-title'),
+  cliConsoleShortId: document.getElementById('cli-console-short-id'),
+  cliConsoleStatus: document.getElementById('cli-console-status'),
+  btnCloseCliConsoleModal: document.getElementById('btn-close-cli-console-modal'),
+  cliConsolePerm: document.getElementById('cli-console-perm'),
+  btnCliConsoleAutowake: document.getElementById('btn-cli-console-autowake'),
+  btnCliConsoleCopyCmd: document.getElementById('btn-cli-console-copy-cmd'),
+  btnCliConsoleStop: document.getElementById('btn-cli-console-stop'),
+  cliConsoleMeta: document.getElementById('cli-console-meta'),
+  cliConsoleLog: document.getElementById('cli-console-log'),
+  cliConsoleInput: document.getElementById('cli-console-input'),
+  btnCliConsoleSend: document.getElementById('btn-cli-console-send'),
 };
 
 function showToast(text, tone = 'info') {
@@ -419,10 +515,13 @@ function resolveFileUri(rawPath, workspace) {
 
 function sessionStateMeta(s) {
   if (s?.runState === 'running') {
+    const isCli = s?.runtime === 'cli';
     return {
-      label: '执行中',
+      label: isCli ? 'CLI 执行中' : '执行中',
       cls: 'status-online status-running',
-      title: '会话正在执行，可实时收到 [SessionSync] 注入',
+      title: isCli
+        ? 'agy CLI 后台正在执行回合并流式上报状态'
+        : '会话正在执行，可实时收到 [SessionSync] 注入',
     };
   }
   if (s?.runState === 'watching') {
@@ -430,6 +529,13 @@ function sessionStateMeta(s) {
       label: '值守待命',
       cls: 'status-watching',
       title: '后台值守在线（0 Token 休眠），发消息预计 1 秒内自动唤醒',
+    };
+  }
+  if (s?.runState === 'cli_ready') {
+    return {
+      label: '⚡ CLI 就绪',
+      cls: 'status-cli-ready',
+      title: 'agy CLI 托管待命（0 进程 0 Token），发消息或被 @ 将秒级自动拉起执行',
     };
   }
   if (s?.status === 'recent') {
@@ -590,6 +696,9 @@ function applySnapshot(snapshot, { resetUnread = false, forceScroll = false } = 
   }
   if (Array.isArray(snapshot.tasks)) {
     state.tasks = snapshot.tasks;
+  }
+  if (Array.isArray(snapshot.activeCliJobs)) {
+    state.activeCliJobs = snapshot.activeCliJobs;
   }
   if (snapshot.uiPrefs && typeof snapshot.uiPrefs === 'object') {
     state.uiPrefs = {
@@ -833,7 +942,14 @@ function getFilteredTopics() {
 
 function isBlankIdleSession(s) {
   if (!s) return false;
-  if (s.status === 'online' || s.runState === 'running' || s.runState === 'watching') return false;
+  if (
+    s.status === 'online' ||
+    s.runState === 'running' ||
+    s.runState === 'watching' ||
+    s.runState === 'cli_ready'
+  ) {
+    return false;
+  }
   const hasSummary = Boolean((s.taskSummary || '').trim());
   const hasFiles = Array.isArray(s.lastEditedFiles) && s.lastEditedFiles.length > 0;
   const hasCustomAlias = Boolean(s.alias && !s.alias.startsWith('sess-'));
@@ -887,8 +1003,14 @@ function renderTopbar() {
 
   const onlineCount = state.sessions.filter((s) => s.status === 'online').length;
   const watchingCount = state.sessions.filter((s) => s.runState === 'watching').length;
+  const cliCount = state.sessions.filter(
+    (s) => s.runtime === 'cli' && (s.runState === 'cli_ready' || s.runState === 'running')
+  ).length;
   if (!state.hasInitialSnapshot) {
     els.summaryBadge.textContent = '等待同步数据…';
+  } else if (cliCount > 0) {
+    const watchPart = watchingCount > 0 ? ` · 值守 ${watchingCount}` : '';
+    els.summaryBadge.textContent = `在线 ${onlineCount}/${state.sessions.length} · CLI ${cliCount}${watchPart} · seq=${state.latestSeq}`;
   } else if (watchingCount > 0) {
     els.summaryBadge.textContent = `在线 ${onlineCount}/${state.sessions.length} · 值守 ${watchingCount} · seq=${state.latestSeq}`;
   } else {
@@ -978,13 +1100,23 @@ function buildSessionCardElement(s, { isDetailDrawer = false, chipOnly = false }
 
   identity.append(aliasEl, idEl);
 
+  const isCli = s.runtime === 'cli';
+  const headBadges = document.createElement('span');
+  headBadges.className = 'session-head-badges';
+
+  const runtimePill = document.createElement('span');
+  runtimePill.className = `runtime-pill ${isCli ? 'is-cli' : 'is-desktop'}`;
+  runtimePill.textContent = isCli ? '💻 CLI' : '🖥 桌面';
+  runtimePill.title = isCli ? 'agy CLI 协同终端' : 'Antigravity 桌面会话';
+
   const meta = sessionStateMeta(s);
   const badge = document.createElement('span');
   badge.className = `status-badge ${meta.cls}`;
   badge.textContent = meta.label;
   badge.title = `${meta.title}（最后活跃：${formatAgo(s.lastSeenAgoSec)}）`;
 
-  head.append(identity, badge);
+  headBadges.append(runtimePill, badge);
+  head.append(identity, headBadges);
   card.appendChild(head);
 
   if (!chipOnly) {
@@ -994,6 +1126,15 @@ function buildSessionCardElement(s, { isDetailDrawer = false, chipOnly = false }
     taskEl.textContent = summaryText ? `📌 ${summaryText}` : '📌 暂无任务摘要（子会话或新会话）';
     if (summaryText) taskEl.title = summaryText;
     card.appendChild(taskEl);
+
+    const cliStepText = typeof s.cliLastStep === 'string' ? s.cliLastStep.trim() : '';
+    if (isCli && cliStepText) {
+      const stepEl = document.createElement('div');
+      stepEl.className = 'session-cli-step';
+      stepEl.textContent = cliStepText;
+      stepEl.title = cliStepText;
+      card.appendChild(stepEl);
+    }
   }
 
   if (s.gitBranch || s.gitWorktree) {
@@ -1109,7 +1250,65 @@ function buildSessionCardElement(s, { isDetailDrawer = false, chipOnly = false }
     const actions = document.createElement('div');
     actions.className = 'session-actions-inline';
 
-    if (s.runState === 'watching') {
+    if (isCli) {
+      const consoleBtn = document.createElement('button');
+      consoleBtn.type = 'button';
+      consoleBtn.className = 'btn btn-xs btn-ghost btn-cli-console';
+      consoleBtn.textContent = '📺 控制台';
+      consoleBtn.title = '打开 CLI 实时流式控制台、切换权限或直接发送指令';
+      consoleBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        openCliConsoleModal(s);
+      });
+      actions.appendChild(consoleBtn);
+
+      if (s.runState === 'running') {
+        const isStoppingCli = state.stoppingCliIds.has(s.conversationId);
+        const stopCliBtn = document.createElement('button');
+        stopCliBtn.type = 'button';
+        stopCliBtn.className = 'btn btn-xs btn-stop-watch btn-cli-stop';
+        stopCliBtn.textContent = isStoppingCli ? '停止中…' : '⏹ 停止';
+        stopCliBtn.title = '停止当前正在执行的 CLI 回合';
+        stopCliBtn.disabled = isStoppingCli;
+        stopCliBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          stopCliWorker(s);
+        });
+        actions.appendChild(stopCliBtn);
+      } else if (s.runState === 'watching') {
+        const isStopping = state.stoppingWatchIds.has(s.conversationId);
+        const stopBtn = document.createElement('button');
+        stopBtn.type = 'button';
+        stopBtn.className = 'btn btn-xs btn-stop-watch';
+        stopBtn.dataset.stopWatch = s.conversationId;
+        stopBtn.textContent = isStopping ? '停止中…' : '停止值守';
+        stopBtn.title = '通知该会话退出后台值守待命状态';
+        stopBtn.disabled = isStopping;
+        stopBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          stopWatchSession(s);
+        });
+        actions.appendChild(stopBtn);
+      } else {
+        const isConfiguring = state.configuringCliIds.has(s.conversationId);
+        const autoWakeEnabled = Boolean(s.cliAutoWake);
+        const autoWakeBtn = document.createElement('button');
+        autoWakeBtn.type = 'button';
+        autoWakeBtn.className = `btn btn-xs btn-cli-autowake${autoWakeEnabled ? ' is-active' : ' btn-ghost'}`;
+        autoWakeBtn.textContent = isConfiguring
+          ? '切换中…'
+          : (autoWakeEnabled ? '⚡ 自动唤醒' : '⚪ 未托管');
+        autoWakeBtn.title = autoWakeEnabled
+          ? '已开启自动唤醒（0 进程 0 Token），点击切换为未托管'
+          : '当前未托管自动唤醒，点击开启自动唤醒';
+        autoWakeBtn.disabled = isConfiguring;
+        autoWakeBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          toggleCliAutoWake(s, !autoWakeEnabled);
+        });
+        actions.appendChild(autoWakeBtn);
+      }
+    } else if (s.runState === 'watching') {
       const isStopping = state.stoppingWatchIds.has(s.conversationId);
       const stopBtn = document.createElement('button');
       stopBtn.type = 'button';
@@ -1268,6 +1467,61 @@ function buildSessionCardElement(s, { isDetailDrawer = false, chipOnly = false }
   return card;
 }
 
+function buildCliJobCardElement(job, { compact = false } = {}) {
+  const isError = job.status === 'error';
+  const card = document.createElement('div');
+  card.className = `cli-job-card${isError ? ' is-error' : ' is-spawning'}`;
+  card.dataset.jobId = job.jobId;
+
+  const head = document.createElement('div');
+  head.className = 'cli-job-head';
+
+  const title = document.createElement('span');
+  title.className = 'cli-job-title';
+  title.textContent = `💻 ${job.alias || job.jobId}`;
+  title.title = `${job.alias || job.jobId} (${job.jobId})`;
+
+  const badge = document.createElement('span');
+  badge.className = `status-badge ${isError ? 'status-error' : 'status-spawning'}`;
+  badge.textContent = isError ? '启动失败' : '拉起中…';
+
+  head.append(title, badge);
+  card.appendChild(head);
+
+  const meta = document.createElement('div');
+  meta.className = 'cli-job-meta';
+
+  const info = document.createElement('span');
+  const wsLabel = pathBasename(job.cwd) || '默认工作区';
+  info.textContent = compact
+    ? wsLabel
+    : `${wsLabel} · ${getChannelLabel(job.channel || 'global')}`;
+
+  const isStopping = state.stoppingJobIds.has(job.jobId);
+  const cancelBtn = document.createElement('button');
+  cancelBtn.type = 'button';
+  cancelBtn.className = 'btn btn-xs btn-stop-watch btn-cancel-cli-job';
+  cancelBtn.textContent = isStopping ? '处理中…' : (isError ? '✕ 关闭' : '⏹ 取消');
+  cancelBtn.disabled = isStopping;
+  cancelBtn.title = isError ? '关闭失败任务提示' : '取消正在启动的后台 CLI 进程';
+  cancelBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    stopCliJob(job);
+  });
+
+  meta.append(info, cancelBtn);
+  card.appendChild(meta);
+
+  if (!compact && isError && job.errorText) {
+    const errEl = document.createElement('div');
+    errEl.className = 'cli-job-error';
+    errEl.textContent = job.errorText;
+    card.appendChild(errEl);
+  }
+
+  return card;
+}
+
 function renderSessions() {
   const activeRenameEl = document.activeElement?.dataset?.renameInput;
   if (activeRenameEl && state.editingSessionId === activeRenameEl) {
@@ -1275,6 +1529,9 @@ function renderSessions() {
   }
 
   const sessions = getFilteredSessions();
+  const activeJobs = (state.activeCliJobs || []).filter(
+    (j) => j && (j.status === 'spawning' || j.status === 'error')
+  );
   els.sessionsCount.textContent = String(sessions.length);
   const hideBlank = Boolean(state.uiPrefs?.hideBlankIdleSessions);
   els.btnHideBlankIdle.classList.toggle('is-active', hideBlank);
@@ -1285,7 +1542,7 @@ function renderSessions() {
   els.btnToggleSessions.textContent = state.sessionsExpanded ? '收起详情' : '展开详情';
   els.btnToggleSessions.setAttribute('aria-expanded', String(state.sessionsExpanded));
 
-  if (sessions.length === 0) {
+  if (sessions.length === 0 && activeJobs.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'empty-state';
     empty.textContent = state.hasInitialSnapshot ? '当前筛选下暂无活跃会话' : '正在加载活跃会话…';
@@ -1297,6 +1554,10 @@ function renderSessions() {
 
   const isCompactMobile = window.innerWidth < 640 && !state.sessionsExpanded;
   const frag = document.createDocumentFragment();
+  for (const job of activeJobs) {
+    frag.appendChild(buildCliJobCardElement(job, { compact: isCompactMobile }));
+  }
+
   const appendSessionCard = (s) => {
     const card = buildSessionCardElement(s, { chipOnly: isCompactMobile });
     card.addEventListener('click', (e) => {
@@ -1312,15 +1573,23 @@ function renderSessions() {
     }
   } else {
     const activeGroup = sessions.filter(
-      (s) => s.status === 'online' || s.runState === 'running' || s.runState === 'watching'
+      (s) =>
+        s.status === 'online' ||
+        s.runState === 'running' ||
+        s.runState === 'watching' ||
+        s.runState === 'cli_ready'
     );
     const dormantGroup = sessions.filter(
-      (s) => s.status !== 'online' && s.runState !== 'running' && s.runState !== 'watching'
+      (s) =>
+        s.status !== 'online' &&
+        s.runState !== 'running' &&
+        s.runState !== 'watching' &&
+        s.runState !== 'cli_ready'
     );
     if (activeGroup.length > 0) {
       const hdr = document.createElement('div');
       hdr.className = 'sessions-group-header';
-      hdr.textContent = `🟢 在线与值守 (${activeGroup.length})`;
+      hdr.textContent = `🟢 在线与自动响应 (${activeGroup.length})`;
       frag.appendChild(hdr);
       for (const s of activeGroup) appendSessionCard(s);
     }
@@ -1908,7 +2177,11 @@ function renderLocksView(filteredLocks = getFilteredLocks()) {
     } else {
       const stateSource = matchedSess || {
         runState: lock.ownerRunState || 'idle',
-        status: (lock.ownerRunState === 'running' || lock.ownerRunState === 'watching') ? 'online' : 'idle',
+        status: (
+          lock.ownerRunState === 'running' ||
+          lock.ownerRunState === 'watching' ||
+          lock.ownerRunState === 'cli_ready'
+        ) ? 'online' : 'idle',
       };
       const stMeta = sessionStateMeta(stateSource);
       const stBadge = document.createElement('span');
@@ -2312,34 +2585,34 @@ function renderOnboardingCard() {
   const total = state.sessions.length;
   const online = state.sessions.filter((s) => s.status === 'online').length;
   const watching = state.sessions.filter((s) => s.runState === 'watching').length;
+  const cliReady = state.sessions.filter((s) => s.runState === 'cli_ready').length;
+  const cliRunning = state.sessions.filter((s) => s.runtime === 'cli' && s.runState === 'running').length;
   const idle = state.sessions.filter((s) => s.runState === 'idle').length;
   const unnamed = state.sessions.filter((s) => (s.alias || '').startsWith('sess-')).length;
   const wsGroups = state.channels.filter((c) => c.name && c.name.startsWith('ws:')).length;
   const customGroups = state.channels.filter(
     (c) => c.name && c.name !== 'global' && !c.name.startsWith('ws:')
   ).length;
+  const autoReadyCount = watching + cliReady + cliRunning;
 
   let tip = '';
   if (total === 0) {
-    tip = '建议：打开任意 Antigravity 对话即可自动接入，也可复制下方常用口令让 AI 加入协作。';
+    tip = '建议：点下方「🚀 一键拉起后台 agy CLI 协同终端」即可免值守启动协同，或接入现有桌面/CLI 会话。';
   } else if (unnamed > 0) {
-    tip = `建议：检测到 ${unnamed} 个未设角色会话（sess-*），先点「✏️ 给会话设角色」一眼区分前后端窗口。`;
-  } else if (watching === 0 && idle > 0) {
-    tip = `建议：当前有 ${idle} 个已空闲会话尚未开启 0-Token 值守，点「🌙 查看唤醒/值守方法」可随时唤醒调度。`;
+    tip = `建议：检测到 ${unnamed} 个未设角色会话（sess-*），可在左侧会话卡片点击「设角色」或直接拉起带角色的 CLI 终端。`;
+  } else if (autoReadyCount === 0 && idle > 0) {
+    tip = `建议：当前有 ${idle} 个已空闲会话尚未开启自动唤醒，可一键拉起或接管 agy CLI 终端实现免值守秒级响应。`;
   } else if (state.tasks.length === 0 && total >= 2) {
     tip = `建议：已有 ${total} 个会话就绪，点「⚡ 打开协作剧本」一键生成分工话题与任务看板。`;
   } else {
-    tip = `建议：协同状态良好（${watching} 个值守待命中），可用下方快捷指令派单或为关键文件上人工保护锁。`;
+    tip = `建议：协同状态良好（${cliReady + cliRunning} 个 CLI 托管 · ${watching} 个桌面值守），可用下方快捷指令派单或上人工保护锁。`;
   }
 
   const groupDesc = customGroups > 0
     ? `${wsGroups} 个工作区分组 + ${customGroups} 个自定义群聊`
     : `${wsGroups} 个工作区分组`;
   els.onboardingLiveDiag.textContent =
-    `实时诊断：共 ${total} 个会话（在线 ${online} · 值守 ${watching} · 待设角色 ${unnamed} · ${groupDesc}）。${tip}`;
-
-  const canSendMessage = Boolean(state.hostCapabilities?.message);
-  els.btnOnboardingWatchCurrent.hidden = !canSendMessage;
+    `实时诊断：共 ${total} 个会话（在线 ${online} · CLI就绪 ${cliReady} · 值守 ${watching} · 待设角色 ${unnamed} · ${groupDesc}）。${tip}`;
 
   els.btnToggleCheatsheet.setAttribute('aria-expanded', String(state.cheatsheetExpanded));
   els.btnToggleCheatsheet.textContent = state.cheatsheetExpanded
@@ -2750,13 +3023,23 @@ function renderComposerDeliveryHint(effectiveChannel, activeTopic, inTopic) {
     );
     if (target) {
       const name = target.alias || target.shortId || target.conversationId;
-      if (target.runState === 'watching') {
+      if (target.runState === 'cli_ready') {
+        text = `✓ ${name}（agy CLI）已托管待命（0 进程 0 Token），发消息将秒级自动拉起执行`;
+        tone = 'is-ready';
+        showCopyCmd = false;
+      } else if (target.runState === 'watching') {
         text = `✓ ${name} 正在值守待命，发消息约 1 秒内自动唤醒`;
         tone = 'is-ready';
         showCopyCmd = false;
       } else if (target.runState === 'running') {
-        text = `✓ ${name} 正在执行中，下一轮思考自动注入`;
+        text = target.runtime === 'cli'
+          ? `✓ ${name}（agy CLI）正在执行中，新消息将排队并在当前回合后自动续跑`
+          : `✓ ${name} 正在执行中，下一轮思考自动注入`;
         tone = 'is-ready';
+        showCopyCmd = false;
+      } else if (target.runtime === 'cli') {
+        text = `⚠ ${name}（agy CLI）当前未开启自动唤醒，可在左侧会话卡点击「⚪ 未托管」开启`;
+        tone = 'is-warn';
         showCopyCmd = false;
       } else {
         text = `⚠ ${name} 当前已空闲，发送后仅排队，不会自动唤醒`;
@@ -2776,16 +3059,24 @@ function renderComposerDeliveryHint(effectiveChannel, activeTopic, inTopic) {
       if (topicMembers) return topicMembers.has(s.conversationId);
       return Array.isArray(s.channels) && s.channels.includes(effectiveChannel);
     });
+    const cliReady = scopeSessions.filter((s) => s.runState === 'cli_ready').length;
     const watching = scopeSessions.filter((s) => s.runState === 'watching').length;
     const running = scopeSessions.filter((s) => s.runState === 'running').length;
-    if (running + watching > 0) {
-      text = `✓ 当前范围内有 ${watching} 个值守、${running} 个执行中会话，消息发出后将自动投递`;
+    if (running + watching + cliReady > 0) {
+      const parts = [];
+      if (cliReady > 0) parts.push(`${cliReady} 个 CLI 就绪`);
+      if (watching > 0) parts.push(`${watching} 个值守`);
+      if (running > 0) parts.push(`${running} 个执行中`);
+      text = `✓ 当前范围内有 ${parts.join('、')}会话，消息发出后将自动投递/唤醒`;
       tone = 'is-ready';
       showCopyCmd = false;
     } else if (scopeSessions.length > 0) {
-      text = '⚠ 当前范围内会话均已空闲，发送后仅排队待读';
+      const allCli = scopeSessions.every((s) => s.runtime === 'cli');
+      text = allCli
+        ? '⚠ 当前范围内 CLI 会话均未开启自动唤醒，发送后仅排队待读'
+        : '⚠ 当前范围内会话均已空闲，发送后仅排队待读';
       tone = 'is-warn';
-      showCopyCmd = true;
+      showCopyCmd = !allCli;
     } else {
       text = '⚠ 当前频道/话题暂无活跃会话';
       tone = 'is-warn';
@@ -2911,6 +3202,9 @@ function renderAll({ scrollToBottom = false } = {}) {
   renderTopicThreadHeader();
   renderTimeline({ scrollToBottom });
   renderComposer();
+  if (state.cliConsoleSessionId && !els.cliConsoleModal.hidden) {
+    renderCliConsoleHeaderAndControls();
+  }
 }
 
 function getClearTargetChannel() {
@@ -3968,6 +4262,824 @@ async function submitLockModal() {
   }
 }
 
+async function stopCliJob(job) {
+  const jobId = job?.jobId;
+  if (!jobId || state.stoppingJobIds.has(jobId)) return;
+  state.stoppingJobIds.add(jobId);
+  renderSessions();
+  try {
+    const res = await app.callServerTool({
+      name: 'app_stop_cli_worker',
+      arguments: { jobId },
+    });
+    if (res?.isError) {
+      throw new Error(extractResultText(res) || '取消 CLI 任务失败');
+    }
+    const structured = res?.structuredContent;
+    if (structured?.snapshot) {
+      applySnapshot(structured.snapshot);
+    } else {
+      await refreshSnapshot({ full: true });
+    }
+    showToast(job.status === 'error' ? '已关闭失败任务提示' : `已取消后台 CLI 启动 (${job.alias || jobId})`, 'success');
+  } catch (err) {
+    showToast(`操作失败：${err instanceof Error ? err.message : String(err)}`, 'danger');
+  } finally {
+    state.stoppingJobIds.delete(jobId);
+    renderSessions();
+  }
+}
+
+async function stopCliWorker(session) {
+  const cid = session?.conversationId;
+  if (!cid || state.stoppingCliIds.has(cid)) return;
+  state.stoppingCliIds.add(cid);
+  renderSessions();
+  if (state.cliConsoleSessionId === cid && !els.cliConsoleModal.hidden) {
+    renderCliConsoleHeaderAndControls();
+  }
+  try {
+    const res = await app.callServerTool({
+      name: 'app_stop_cli_worker',
+      arguments: { conversationId: cid },
+    });
+    if (res?.isError) {
+      throw new Error(extractResultText(res) || '停止 CLI 执行失败');
+    }
+    const structured = res?.structuredContent;
+    if (structured?.snapshot) {
+      applySnapshot(structured.snapshot);
+    } else {
+      await refreshSnapshot({ full: true });
+    }
+    const label = structured?.session?.alias || session.alias || session.shortId || cid.slice(0, 6);
+    showToast(`已向 CLI 会话「${label}」发送停止信号`, 'success');
+    if (state.cliConsoleSessionId === cid && !els.cliConsoleModal.hidden) {
+      await fetchCliConsoleLogs(cid, { scrollToBottom: true });
+    }
+  } catch (err) {
+    showToast(`停止失败：${err instanceof Error ? err.message : String(err)}`, 'danger');
+  } finally {
+    state.stoppingCliIds.delete(cid);
+    renderAll();
+  }
+}
+
+async function toggleCliAutoWake(session, nextAutoWake) {
+  const cid = session?.conversationId;
+  if (!cid || state.configuringCliIds.has(cid)) return;
+  state.configuringCliIds.add(cid);
+  renderSessions();
+  try {
+    const res = await app.callServerTool({
+      name: 'app_configure_cli_session',
+      arguments: { conversationId: cid, autoWake: Boolean(nextAutoWake) },
+    });
+    if (res?.isError) {
+      throw new Error(extractResultText(res) || '更新 CLI 托管状态失败');
+    }
+    const structured = res?.structuredContent;
+    if (structured?.snapshot) {
+      applySnapshot(structured.snapshot);
+    } else {
+      await refreshSnapshot({ full: true });
+    }
+    const label = structured?.session?.alias || session.alias || session.shortId || cid.slice(0, 6);
+    showToast(
+      nextAutoWake ? `已开启 @${label} 的自动唤醒（⚡ CLI 就绪）` : `已关闭 @${label} 的自动唤醒托管`,
+      'success'
+    );
+  } catch (err) {
+    showToast(`配置失败：${err instanceof Error ? err.message : String(err)}`, 'danger');
+  } finally {
+    state.configuringCliIds.delete(cid);
+    renderAll();
+  }
+}
+
+function setCliSpawnPreset(presetId) {
+  const key = CLI_SQUAD_PRESETS[presetId] ? presetId : 'single';
+  state.cliSpawnPreset = key;
+  for (const btn of els.cliSpawnPresets.querySelectorAll('.cli-preset-btn[data-cli-preset]')) {
+    const active = btn.dataset.cliPreset === key;
+    btn.classList.toggle('is-selected', active);
+    btn.setAttribute('aria-pressed', String(active));
+  }
+  const preset = CLI_SQUAD_PRESETS[key];
+  if (key === 'single') {
+    els.cliSpawnSquadHint.hidden = true;
+    els.cliSpawnSquadHint.textContent = '';
+    els.cliSpawnAlias.disabled = false;
+  } else {
+    els.cliSpawnSquadHint.textContent = preset.hint;
+    els.cliSpawnSquadHint.hidden = false;
+    els.cliSpawnAlias.disabled = true;
+  }
+}
+
+function renderCliSpawnCwdChips() {
+  const seen = new Set();
+  const workspaces = [];
+  for (const s of state.sessions) {
+    const ws = typeof s?.workspace === 'string' ? s.workspace.trim() : '';
+    if (!ws || seen.has(ws)) continue;
+    seen.add(ws);
+    workspaces.push(ws);
+  }
+  if (workspaces.length === 0) {
+    els.cliSpawnCwdChips.hidden = true;
+    els.cliSpawnCwdChips.replaceChildren();
+    return;
+  }
+  const frag = document.createDocumentFragment();
+  for (const ws of workspaces.slice(0, 8)) {
+    const chip = document.createElement('button');
+    chip.type = 'button';
+    chip.className = 'mini-pill';
+    chip.textContent = `📁 ${pathBasename(ws) || ws}`;
+    chip.title = ws;
+    chip.addEventListener('click', () => {
+      els.cliSpawnCwd.value = ws;
+      const matched = state.sessions.find((s) => s.workspace === ws && s.defaultChannel);
+      if (
+        matched?.defaultChannel &&
+        Array.from(els.cliSpawnChannel.options).some((o) => o.value === matched.defaultChannel)
+      ) {
+        els.cliSpawnChannel.value = matched.defaultChannel;
+      }
+    });
+    frag.appendChild(chip);
+  }
+  els.cliSpawnCwdChips.replaceChildren(frag);
+  els.cliSpawnCwdChips.hidden = false;
+}
+
+function renderCliEnvStatusAndModels() {
+  const prevModel = els.cliSpawnModel.value;
+  if (state.cliEnvLoading) {
+    els.cliSpawnEnvStatus.className = 'cli-env-status';
+    els.cliSpawnEnvStatus.textContent = '正在检测本机 agy CLI 环境与可用模型…';
+    els.btnRefreshCliEnv.disabled = true;
+    return;
+  }
+  els.btnRefreshCliEnv.disabled = false;
+  const env = state.cliEnv;
+  if (!env) {
+    els.cliSpawnEnvStatus.className = 'cli-env-status';
+    els.cliSpawnEnvStatus.textContent = '点击「刷新模型」检测本机 agy CLI 环境。';
+    return;
+  }
+  const models = Array.isArray(env.models) ? env.models : [];
+  if (env.installed) {
+    els.cliSpawnEnvStatus.className = 'cli-env-status is-ok';
+    els.cliSpawnEnvStatus.textContent =
+      `✓ 已检测到本机 agy CLI（${models.length} 个可用模型 · ${Number(env.discoverableCount || 0)} 个历史 CLI 会话）`;
+  } else {
+    els.cliSpawnEnvStatus.className = 'cli-env-status is-warn';
+    els.cliSpawnEnvStatus.textContent =
+      '⚠ 未检测到本机 agy CLI 可执行文件（可安装 agy CLI 或配置 SESSION_SYNC_AGY_BIN）';
+  }
+
+  const frag = document.createDocumentFragment();
+  const defOpt = document.createElement('option');
+  defOpt.value = '';
+  defOpt.textContent = '默认模型（跟随 agy CLI 配置）';
+  frag.appendChild(defOpt);
+  for (const m of models) {
+    if (!m?.id) continue;
+    const opt = document.createElement('option');
+    opt.value = m.id;
+    opt.textContent = m.label || m.id;
+    frag.appendChild(opt);
+  }
+  els.cliSpawnModel.replaceChildren(frag);
+  if (prevModel && models.some((m) => m.id === prevModel)) {
+    els.cliSpawnModel.value = prevModel;
+  }
+}
+
+async function loadCliEnvironment({ refresh = false } = {}) {
+  if (state.cliEnvLoading) return;
+  state.cliEnvLoading = true;
+  renderCliEnvStatusAndModels();
+  try {
+    const res = await app.callServerTool({
+      name: 'app_cli_environment',
+      arguments: { refresh: Boolean(refresh) },
+    });
+    if (res?.isError) {
+      throw new Error(extractResultText(res) || '检测 agy CLI 环境失败');
+    }
+    state.cliEnv = res?.structuredContent?.cliEnv || null;
+  } catch (err) {
+    els.cliSpawnEnvStatus.className = 'cli-env-status is-warn';
+    els.cliSpawnEnvStatus.textContent = `环境检测异常：${err instanceof Error ? err.message : String(err)}`;
+  } finally {
+    state.cliEnvLoading = false;
+    renderCliEnvStatusAndModels();
+  }
+}
+
+function openCliSpawnModal() {
+  setCliSpawnPreset('single');
+  const defaultCh = populateChannelSelect(els.cliSpawnChannel);
+  const channelSess = defaultCh !== 'global'
+    ? state.sessions.find((s) => s.workspace && (s.defaultChannel === defaultCh || (Array.isArray(s.channels) && s.channels.includes(defaultCh))))
+    : null;
+  const fallbackSess = channelSess || state.sessions.find((s) => s.workspace);
+  els.cliSpawnCwd.value = fallbackSess?.workspace || '';
+  els.cliSpawnAlias.value = '';
+  els.cliSpawnPerm.value = 'safe';
+  els.cliSpawnPrompt.value = '';
+  for (const chip of els.cliSpawnRoleChips.querySelectorAll('.role-preset-chip')) {
+    chip.classList.remove('is-selected');
+  }
+  renderCliSpawnCwdChips();
+  els.cliSpawnModal.hidden = false;
+  els.cliSpawnAlias.focus();
+  if (!state.cliEnv) {
+    loadCliEnvironment({ refresh: false });
+  } else {
+    renderCliEnvStatusAndModels();
+  }
+}
+
+function closeCliSpawnModal(force = false) {
+  if (state.modalSubmitInFlight && !force) return;
+  els.cliSpawnModal.hidden = true;
+}
+
+async function submitCliSpawnModal() {
+  if (state.modalSubmitInFlight) return;
+  const presetKey = state.cliSpawnPreset || 'single';
+  const cwd = els.cliSpawnCwd.value.trim();
+  const channel = els.cliSpawnChannel.value || 'global';
+  const model = els.cliSpawnModel.value || '';
+  const permissionMode = els.cliSpawnPerm.value === 'auto_all' ? 'auto_all' : 'safe';
+  const initialPrompt = els.cliSpawnPrompt.value.trim();
+
+  let args;
+  if (presetKey === 'single') {
+    const alias = els.cliSpawnAlias.value.trim() || 'CLI-Worker';
+    args = {
+      alias,
+      cwd,
+      channel,
+      model,
+      permissionMode,
+      initialPrompt,
+    };
+  } else {
+    const squad = CLI_SQUAD_PRESETS[presetKey];
+    args = {
+      workers: squad.workers.map((w) => ({
+        alias: w.alias,
+        cwd,
+        channel,
+        model,
+        permissionMode,
+        initialPrompt: initialPrompt ? `${w.promptPrefix}${initialPrompt}` : w.defaultPrompt,
+      })),
+    };
+  }
+
+  state.modalSubmitInFlight = true;
+  els.btnSubmitCliSpawn.disabled = true;
+  els.btnSubmitCliSpawn.textContent = '拉起中…';
+  try {
+    const res = await app.callServerTool({
+      name: 'app_spawn_cli_worker',
+      arguments: args,
+    });
+    if (res?.isError) {
+      throw new Error(extractResultText(res) || '拉起后台 CLI 终端失败');
+    }
+    const structured = res?.structuredContent;
+    if (structured?.snapshot) {
+      applySnapshot(structured.snapshot);
+    } else {
+      await refreshSnapshot({ full: true });
+    }
+    const launchedCount = Number(structured?.launchedCount || 0);
+    const totalCount = Array.isArray(structured?.jobs) ? structured.jobs.length : 1;
+    if (launchedCount === 0) {
+      const errText = structured?.jobs?.[0]?.errorText || '后台 CLI 启动失败';
+      showToast(`拉起失败：${errText}`, 'danger');
+      return;
+    }
+    closeCliSpawnModal(true);
+    if (state.selectedChannel !== '__all__' && state.selectedChannel !== channel) {
+      state.selectedChannel = channel;
+      state.channelSubView = 'messages';
+      renderAll();
+    }
+    showToast(`已拉起 ${launchedCount}/${totalCount} 个后台 agy CLI 协同终端`, 'success');
+  } catch (err) {
+    showToast(`拉起失败：${err instanceof Error ? err.message : String(err)}`, 'danger');
+  } finally {
+    state.modalSubmitInFlight = false;
+    els.btnSubmitCliSpawn.disabled = false;
+    els.btnSubmitCliSpawn.textContent = '🚀 拉起 CLI 终端';
+  }
+}
+
+async function copyCliTerminalCommand(cmdText, modalTitle = '复制终端命令') {
+  if (!cmdText) return;
+  const copied = await copyTextBestEffort(cmdText);
+  if (copied) {
+    showToast(`已复制命令：${cmdText}`, 'success');
+  } else {
+    openCopyFallbackModal(modalTitle, cmdText);
+  }
+}
+
+function renderCliImportList() {
+  if (state.cliImportLoading) {
+    const loading = document.createElement('div');
+    loading.className = 'modal-member-empty';
+    loading.textContent = '正在扫描本机 ~/.gemini/antigravity-cli 历史会话…';
+    els.cliImportList.replaceChildren(loading);
+    return;
+  }
+
+  const items = Array.isArray(state.cliImportSessions) ? state.cliImportSessions : [];
+  if (items.length > 0 && items[0]?.conversationId) {
+    els.cliImportResumeExample.textContent = `agy -r ${items[0].conversationId}`;
+  } else {
+    els.cliImportResumeExample.textContent = 'agy -r <id>';
+  }
+
+  if (items.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'modal-member-empty';
+    empty.textContent = '未发现本机 agy CLI 历史会话（可点击「💻 + 新建 CLI」直接创建，或在外部终端运行 agy）';
+    els.cliImportList.replaceChildren(empty);
+    return;
+  }
+
+  const frag = document.createDocumentFragment();
+  for (const item of items) {
+    const card = document.createElement('div');
+    card.className = 'cli-import-item';
+    card.dataset.conversationId = item.conversationId;
+
+    const head = document.createElement('div');
+    head.className = 'cli-import-head';
+
+    const titleWrap = document.createElement('div');
+    titleWrap.className = 'cli-import-title-wrap';
+
+    const titleEl = document.createElement('span');
+    titleEl.className = 'cli-import-title';
+    titleEl.textContent = item.title || item.shortId;
+
+    const idEl = document.createElement('span');
+    idEl.className = 'session-short-id';
+    idEl.textContent = item.shortId || item.conversationId.slice(0, 6);
+
+    const stepsEl = document.createElement('span');
+    stepsEl.className = 'cli-import-steps';
+    stepsEl.textContent = `${Number(item.stepCount || 0)} 步`;
+
+    titleWrap.append(titleEl, idEl, stepsEl);
+    head.appendChild(titleWrap);
+
+    if (item.alreadyImported) {
+      const impBadge = document.createElement('span');
+      impBadge.className = `status-badge ${item.cliAutoWake ? 'status-cli-ready' : 'status-idle'}`;
+      impBadge.textContent = item.cliAutoWake ? '⚡ 已托管' : '已接入';
+      head.appendChild(impBadge);
+    }
+    card.appendChild(head);
+
+    if (item.preview && item.preview !== item.title) {
+      const prevEl = document.createElement('div');
+      prevEl.className = 'cli-import-preview';
+      prevEl.textContent = item.preview;
+      card.appendChild(prevEl);
+    }
+
+    const meta = document.createElement('div');
+    meta.className = 'cli-import-meta';
+    const wsSpan = document.createElement('span');
+    wsSpan.textContent = item.workspace ? `工作区：${item.workspace}` : '工作区：(未记录)';
+    const timeSpan = document.createElement('span');
+    timeSpan.textContent = item.lastModifiedTime ? String(item.lastModifiedTime) : '';
+    meta.append(wsSpan, timeSpan);
+    card.appendChild(meta);
+
+    const actions = document.createElement('div');
+    actions.className = 'cli-import-actions';
+
+    const aliasInput = document.createElement('input');
+    aliasInput.type = 'text';
+    aliasInput.className = 'cli-import-alias-input';
+    aliasInput.maxLength = 48;
+    aliasInput.placeholder = '角色别名（可选，如 后端开发）';
+    aliasInput.value = item.alias || '';
+
+    const isImporting = state.cliImportingIds.has(item.conversationId);
+    const importBtn = document.createElement('button');
+    importBtn.type = 'button';
+    importBtn.className = 'btn btn-xs btn-primary btn-import-cli-session';
+    importBtn.textContent = isImporting
+      ? '接入中…'
+      : (item.alreadyImported && item.cliAutoWake ? '⚡ 更新接入配置' : '⚡ 接入并开启自动唤醒');
+    importBtn.disabled = isImporting;
+    importBtn.addEventListener('click', () => {
+      importCliSession(item, aliasInput.value.trim());
+    });
+
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.className = 'btn btn-xs btn-ghost btn-copy-cli-resume';
+    copyBtn.textContent = `📋 复制 agy -r ${item.shortId || item.conversationId.slice(0, 6)}`;
+    copyBtn.title = `agy -r ${item.conversationId}`;
+    copyBtn.addEventListener('click', () => {
+      copyCliTerminalCommand(`agy -r ${item.conversationId}`, '复制恢复终端命令');
+    });
+
+    actions.append(aliasInput, importBtn, copyBtn);
+    card.appendChild(actions);
+    frag.appendChild(card);
+  }
+
+  els.cliImportList.replaceChildren(frag);
+}
+
+async function discoverCliSessions() {
+  state.cliImportLoading = true;
+  els.btnRefreshCliImport.disabled = true;
+  renderCliImportList();
+  try {
+    const res = await app.callServerTool({
+      name: 'app_discover_cli_sessions',
+      arguments: { limit: 30 },
+    });
+    if (res?.isError) {
+      throw new Error(extractResultText(res) || '扫描本机 CLI 会话失败');
+    }
+    state.cliImportSessions = Array.isArray(res?.structuredContent?.localSessions)
+      ? res.structuredContent.localSessions
+      : [];
+  } catch (err) {
+    state.cliImportSessions = [];
+    showToast(`扫描本机 CLI 会话失败：${err instanceof Error ? err.message : String(err)}`, 'danger');
+  } finally {
+    state.cliImportLoading = false;
+    els.btnRefreshCliImport.disabled = false;
+    renderCliImportList();
+  }
+}
+
+function openCliImportModal() {
+  populateChannelSelect(els.cliImportChannel);
+  els.cliImportModal.hidden = false;
+  discoverCliSessions();
+}
+
+function closeCliImportModal(force = false) {
+  if (state.cliImportingIds.size > 0 && !force) return;
+  els.cliImportModal.hidden = true;
+}
+
+async function importCliSession(item, customAlias = '') {
+  const cid = item?.conversationId;
+  if (!cid || state.cliImportingIds.has(cid)) return;
+  state.cliImportingIds.add(cid);
+  renderCliImportList();
+  const channel = els.cliImportChannel.value || 'global';
+  const fallbackTitleAlias = (item.title && !item.title.startsWith('cli-')) ? item.title.slice(0, 32) : '';
+  const alias = customAlias || item.alias || fallbackTitleAlias;
+  try {
+    const res = await app.callServerTool({
+      name: 'app_import_cli_session',
+      arguments: {
+        conversationId: cid,
+        alias,
+        workspace: item.workspace || '',
+        channel,
+        autoWake: true,
+      },
+    });
+    if (res?.isError) {
+      throw new Error(extractResultText(res) || '接入 CLI 会话失败');
+    }
+    const structured = res?.structuredContent;
+    if (structured?.snapshot) {
+      applySnapshot(structured.snapshot);
+    } else {
+      await refreshSnapshot({ full: true });
+    }
+    const importedSess = structured?.session;
+    state.cliImportSessions = state.cliImportSessions.map((entry) =>
+      entry.conversationId === cid
+        ? {
+            ...entry,
+            alreadyImported: true,
+            cliAutoWake: true,
+            alias: importedSess?.alias || alias || entry.alias,
+          }
+        : entry
+    );
+    showToast(`已接管 CLI 会话「${importedSess?.alias || item.shortId}」并开启自动唤醒`, 'success');
+  } catch (err) {
+    showToast(`接入失败：${err instanceof Error ? err.message : String(err)}`, 'danger');
+  } finally {
+    state.cliImportingIds.delete(cid);
+    renderCliImportList();
+  }
+}
+
+function getCliConsoleTargetSession() {
+  const cid = state.cliConsoleSessionId;
+  if (!cid) return null;
+  return state.sessions.find((s) => s.conversationId === cid) || state.cliConsoleSession || null;
+}
+
+function renderCliConsoleHeaderAndControls() {
+  const sess = getCliConsoleTargetSession();
+  if (!sess) return;
+  const cid = sess.conversationId;
+  const shortId = sess.shortId || cid.slice(0, 6);
+  const alias = sess.alias || shortId;
+
+  els.cliConsoleTitle.textContent = `📺 CLI 控制台 · ${alias}`;
+  els.cliConsoleShortId.textContent = shortId;
+
+  const meta = sessionStateMeta(sess);
+  els.cliConsoleStatus.className = `status-badge ${meta.cls}`;
+  els.cliConsoleStatus.textContent = meta.label;
+  els.cliConsoleStatus.title = meta.title;
+
+  els.cliConsolePerm.value = sess.cliPermissionMode === 'auto_all' ? 'auto_all' : 'safe';
+  els.cliConsolePerm.disabled = state.cliConsoleConfiguring;
+
+  const autoWake = Boolean(sess.cliAutoWake);
+  els.btnCliConsoleAutowake.classList.toggle('is-active', autoWake);
+  els.btnCliConsoleAutowake.classList.toggle('btn-ghost', !autoWake);
+  els.btnCliConsoleAutowake.setAttribute('aria-pressed', String(autoWake));
+  els.btnCliConsoleAutowake.textContent = autoWake ? '⚡ 自动唤醒：开' : '⚪ 自动唤醒：关';
+  els.btnCliConsoleAutowake.disabled = state.cliConsoleConfiguring;
+
+  els.btnCliConsoleCopyCmd.textContent = `📋 复制终端命令 (agy -r ${shortId})`;
+  els.btnCliConsoleCopyCmd.title = `agy -r ${cid}`;
+
+  const isRunning = sess.runState === 'running';
+  const isStopping = state.stoppingCliIds.has(cid);
+  els.btnCliConsoleStop.disabled = !isRunning || isStopping;
+  els.btnCliConsoleStop.textContent = isStopping ? '停止中…' : '⏹ 停止执行';
+
+  const chLabel = getChannelLabel(sess.defaultChannel || (Array.isArray(sess.channels) ? sess.channels[0] : '') || 'global');
+  const stepPart = sess.cliLastStep ? ` · 最近步骤：${sess.cliLastStep}` : '';
+  els.cliConsoleMeta.textContent =
+    `工作区：${sess.workspace || '(默认)'} · 频道：${chLabel} · 模型：${sess.cliModel || '默认模型'}${stepPart}`;
+}
+
+function renderCliConsoleLog({ scrollToBottom = false } = {}) {
+  const events = Array.isArray(state.cliConsoleEvents) ? state.cliConsoleEvents : [];
+  const wasNearBottom = scrollToBottom ||
+    (els.cliConsoleLog.scrollHeight - els.cliConsoleLog.scrollTop - els.cliConsoleLog.clientHeight < 48);
+
+  if (events.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'modal-member-empty';
+    empty.textContent = state.cliConsoleLoading
+      ? '正在加载 CLI 执行日志…'
+      : '暂无 CLI 执行日志（向下方输入指令或被 @ 唤醒后将实时流式输出工具调用与结果）';
+    els.cliConsoleLog.replaceChildren(empty);
+    return;
+  }
+
+  const frag = document.createDocumentFragment();
+  for (const ev of events) {
+    const entry = document.createElement('div');
+    entry.className = `cli-log-entry is-${ev.kind || 'info'}`;
+
+    const line = document.createElement('div');
+    line.className = 'cli-log-line';
+
+    const timeEl = document.createElement('span');
+    timeEl.className = 'cli-log-time';
+    timeEl.textContent = `[${formatClock(ev.createdAt)}]`;
+
+    const kindEl = document.createElement('span');
+    kindEl.className = 'cli-log-kind';
+    kindEl.textContent = ev.kind || 'info';
+
+    const sumEl = document.createElement('span');
+    sumEl.className = 'cli-log-summary';
+    sumEl.textContent = ev.summary || '';
+
+    line.append(timeEl, kindEl, sumEl);
+    entry.appendChild(line);
+
+    if (ev.detail) {
+      const detailEl = document.createElement('div');
+      detailEl.className = 'cli-log-detail';
+      const detailStr = String(ev.detail);
+      detailEl.textContent = detailStr.length > 500 ? `${detailStr.slice(0, 500)}…` : detailStr;
+      entry.appendChild(detailEl);
+    }
+
+    frag.appendChild(entry);
+  }
+
+  els.cliConsoleLog.replaceChildren(frag);
+  if (wasNearBottom) {
+    els.cliConsoleLog.scrollTop = els.cliConsoleLog.scrollHeight;
+  }
+}
+
+async function fetchCliConsoleLogs(conversationId, { scrollToBottom = false } = {}) {
+  const cid = conversationId || state.cliConsoleSessionId;
+  if (!cid) return;
+  state.cliConsoleLoading = true;
+  try {
+    const res = await app.callServerTool({
+      name: 'app_get_cli_logs',
+      arguments: { conversationId: cid, limit: 80 },
+    });
+    if (state.cliConsoleSessionId !== cid || els.cliConsoleModal.hidden) return;
+    if (res?.isError) {
+      throw new Error(extractResultText(res) || '读取 CLI 日志失败');
+    }
+    const structured = res?.structuredContent;
+    state.cliConsoleEvents = Array.isArray(structured?.events) ? structured.events : [];
+    if (structured?.session) {
+      const mergedSess = {
+        ...(state.cliConsoleSession || {}),
+        ...structured.session,
+        shortId: state.cliConsoleSession?.shortId || structured.session.conversationId.slice(0, 6),
+      };
+      state.cliConsoleSession = mergedSess;
+      let sessionChanged = false;
+      state.sessions = state.sessions.map((s) => {
+        if (s.conversationId !== cid) return s;
+        if (
+          s.runState !== mergedSess.runState ||
+          s.cliAutoWake !== mergedSess.cliAutoWake ||
+          s.cliPermissionMode !== mergedSess.cliPermissionMode ||
+          s.cliLastStep !== mergedSess.cliLastStep
+        ) {
+          sessionChanged = true;
+        }
+        return { ...s, ...mergedSess };
+      });
+      if (sessionChanged) {
+        renderSessions();
+      }
+    }
+    state.cliConsoleLoading = false;
+    renderCliConsoleHeaderAndControls();
+    renderCliConsoleLog({ scrollToBottom });
+  } catch (err) {
+    state.cliConsoleLoading = false;
+    if (state.cliConsoleEvents.length === 0) {
+      const errEl = document.createElement('div');
+      errEl.className = 'modal-member-empty';
+      errEl.textContent = `加载日志失败：${err instanceof Error ? err.message : String(err)}`;
+      els.cliConsoleLog.replaceChildren(errEl);
+    }
+  }
+}
+
+function openCliConsoleModal(session) {
+  if (!session?.conversationId) return;
+  if (state.cliConsoleTimer) {
+    clearInterval(state.cliConsoleTimer);
+    state.cliConsoleTimer = null;
+  }
+  state.cliConsoleSessionId = session.conversationId;
+  state.cliConsoleSession = session;
+  state.cliConsoleEvents = [];
+  state.cliConsoleLoading = true;
+
+  els.cliConsoleInput.value = '';
+  renderCliConsoleHeaderAndControls();
+  renderCliConsoleLog({ scrollToBottom: true });
+  els.cliConsoleModal.hidden = false;
+  els.cliConsoleInput.focus();
+
+  state.cliConsoleTimer = setInterval(() => {
+    if (els.cliConsoleModal.hidden || !state.cliConsoleSessionId) return;
+    fetchCliConsoleLogs(state.cliConsoleSessionId);
+  }, POLL_INTERVAL_MS);
+
+  fetchCliConsoleLogs(session.conversationId, { scrollToBottom: true });
+}
+
+function closeCliConsoleModal() {
+  if (state.cliConsoleTimer) {
+    clearInterval(state.cliConsoleTimer);
+    state.cliConsoleTimer = null;
+  }
+  state.cliConsoleSessionId = null;
+  state.cliConsoleSession = null;
+  state.cliConsoleEvents = [];
+  els.cliConsoleModal.hidden = true;
+}
+
+async function configureCliConsoleSession(patch = {}) {
+  const cid = state.cliConsoleSessionId;
+  if (!cid || state.cliConsoleConfiguring) return;
+  state.cliConsoleConfiguring = true;
+  renderCliConsoleHeaderAndControls();
+  try {
+    const res = await app.callServerTool({
+      name: 'app_configure_cli_session',
+      arguments: { conversationId: cid, ...patch },
+    });
+    if (res?.isError) {
+      throw new Error(extractResultText(res) || '更新 CLI 配置失败');
+    }
+    const structured = res?.structuredContent;
+    if (structured?.session) {
+      const mergedSess = {
+        ...(state.cliConsoleSession || {}),
+        ...structured.session,
+        shortId: state.cliConsoleSession?.shortId || structured.session.conversationId.slice(0, 6),
+      };
+      state.cliConsoleSession = mergedSess;
+      let sessionChanged = false;
+      state.sessions = state.sessions.map((s) => {
+        if (s.conversationId !== cid) return s;
+        if (
+          s.runState !== mergedSess.runState ||
+          s.cliAutoWake !== mergedSess.cliAutoWake ||
+          s.cliPermissionMode !== mergedSess.cliPermissionMode ||
+          s.cliLastStep !== mergedSess.cliLastStep
+        ) {
+          sessionChanged = true;
+        }
+        return { ...s, ...mergedSess };
+      });
+      if (sessionChanged) {
+        renderSessions();
+      }
+    }
+    if (structured?.snapshot) {
+      applySnapshot(structured.snapshot);
+    } else {
+      await refreshSnapshot({ full: true });
+    }
+    showToast('已更新 CLI 控制台配置', 'success');
+  } catch (err) {
+    showToast(`配置更新失败：${err instanceof Error ? err.message : String(err)}`, 'danger');
+  } finally {
+    state.cliConsoleConfiguring = false;
+    renderCliConsoleHeaderAndControls();
+  }
+}
+
+async function sendCliConsoleInstruction() {
+  const sess = getCliConsoleTargetSession();
+  const cid = sess?.conversationId || state.cliConsoleSessionId;
+  if (!cid || state.cliConsoleSending) return;
+  const text = els.cliConsoleInput.value.trim();
+  if (!text) {
+    showToast('请输入要发送给该 CLI 会话的指令', 'warning');
+    els.cliConsoleInput.focus();
+    return;
+  }
+  const channel = sess?.defaultChannel || (Array.isArray(sess?.channels) ? sess.channels[0] : '') || state.composerChannel || 'global';
+
+  state.cliConsoleSending = true;
+  els.btnCliConsoleSend.disabled = true;
+  els.btnCliConsoleSend.textContent = '发送中…';
+  try {
+    const res = await app.callServerTool({
+      name: 'app_post_message',
+      arguments: {
+        channel,
+        message: text,
+        to: cid,
+        priority: 'urgent',
+        kind: 'msg',
+        senderAlias: '人工调度',
+      },
+    });
+    if (res?.isError) {
+      throw new Error(extractResultText(res) || '发送指令失败');
+    }
+    els.cliConsoleInput.value = '';
+    const structured = res?.structuredContent;
+    if (structured?.snapshot) {
+      applySnapshot(structured.snapshot, { forceScroll: true });
+    } else {
+      await refreshSnapshot({ full: false });
+    }
+    showToast(`已向 @${sess?.alias || cid.slice(0, 6)} 发送紧急指令，CLI 将自动唤醒执行`, 'success');
+    await fetchCliConsoleLogs(cid, { scrollToBottom: true });
+  } catch (err) {
+    showToast(`发送失败：${err instanceof Error ? err.message : String(err)}`, 'danger');
+  } finally {
+    state.cliConsoleSending = false;
+    els.btnCliConsoleSend.disabled = false;
+    els.btnCliConsoleSend.textContent = '发送';
+  }
+}
+
 function summarizeMessageTitle(body, maxLen = 72) {
   const firstLine = String(body || '')
     .split(/\r?\n/)
@@ -4544,6 +5656,18 @@ function wireEvents() {
     refreshSnapshot({ full: true, manual: true });
   });
 
+  els.btnOpenCliSpawn.addEventListener('click', () => {
+    openCliSpawnModal();
+  });
+
+  els.btnOpenCliImport.addEventListener('click', () => {
+    openCliImportModal();
+  });
+
+  els.btnPanelSpawnCli.addEventListener('click', () => {
+    openCliSpawnModal();
+  });
+
   els.btnOpenPlaybooks.addEventListener('click', () => {
     openPlaybookModal();
   });
@@ -4566,26 +5690,16 @@ function wireEvents() {
     showToast('已收起向导（点击右上角「🧭 怎么用」可随时重开）', 'info');
   });
 
-  els.btnOnboardingRename.addEventListener('click', () => {
-    const target = state.sessions.find((s) => (s.alias || '').startsWith('sess-')) || state.sessions[0];
-    if (!target) {
-      showToast('当前暂无活跃会话，启动任意 Antigravity 对话后即可设角色', 'warning');
-      return;
-    }
-    startRename(target);
-  });
-
-  els.btnOnboardingWakeup.addEventListener('click', () => {
-    const idleTarget = state.sessions.find((s) => s.runState === 'idle') || null;
-    openWakeupModal(idleTarget);
-  });
-
-  els.btnOnboardingWatchCurrent.addEventListener('click', () => {
-    sendWatchPromptToCurrent(els.btnOnboardingWatchCurrent);
+  els.btnOnboardingSpawnCli.addEventListener('click', () => {
+    openCliSpawnModal();
   });
 
   els.btnOnboardingPlaybook.addEventListener('click', () => {
     openPlaybookModal();
+  });
+
+  els.btnOnboardingImportCli.addEventListener('click', () => {
+    openCliImportModal();
   });
 
   els.btnToggleCheatsheet.addEventListener('click', () => {
@@ -4976,6 +6090,78 @@ function wireEvents() {
     }
   });
 
+  els.cliSpawnPresets.addEventListener('click', (e) => {
+    const btn = e.target.closest('.cli-preset-btn[data-cli-preset]');
+    if (!btn) return;
+    setCliSpawnPreset(btn.dataset.cliPreset);
+  });
+  els.cliSpawnRoleChips.addEventListener('click', (e) => {
+    const chip = e.target.closest('.role-preset-chip[data-cli-role]');
+    if (!chip) return;
+    const role = chip.dataset.cliRole || '';
+    if (state.cliSpawnPreset !== 'single') {
+      setCliSpawnPreset('single');
+    }
+    els.cliSpawnAlias.value = role;
+    for (const c of els.cliSpawnRoleChips.querySelectorAll('.role-preset-chip')) {
+      c.classList.toggle('is-selected', c === chip);
+    }
+    els.cliSpawnAlias.focus();
+  });
+  els.btnRefreshCliEnv.addEventListener('click', () => {
+    loadCliEnvironment({ refresh: true });
+  });
+  els.btnSubmitCliSpawn.addEventListener('click', submitCliSpawnModal);
+  els.btnCancelCliSpawn.addEventListener('click', () => closeCliSpawnModal());
+  els.btnCloseCliSpawnModal.addEventListener('click', () => closeCliSpawnModal());
+  els.cliSpawnModal.addEventListener('click', (e) => {
+    if (e.target === els.cliSpawnModal) closeCliSpawnModal();
+  });
+
+  els.btnRefreshCliImport.addEventListener('click', discoverCliSessions);
+  els.btnCloseCliImportModal.addEventListener('click', () => closeCliImportModal());
+  els.btnDoneCliImport.addEventListener('click', () => closeCliImportModal());
+  els.cliImportModal.addEventListener('click', (e) => {
+    if (e.target === els.cliImportModal) closeCliImportModal();
+  });
+  els.btnCopyCliCmdNew.addEventListener('click', () => {
+    copyCliTerminalCommand('agy', '复制外部终端启动命令');
+  });
+  els.btnCopyCliCmdResume.addEventListener('click', () => {
+    const example = els.cliImportResumeExample.textContent?.trim() || 'agy -r <id>';
+    copyCliTerminalCommand(example, '复制外部终端恢复命令');
+  });
+
+  els.btnCloseCliConsoleModal.addEventListener('click', closeCliConsoleModal);
+  els.cliConsoleModal.addEventListener('click', (e) => {
+    if (e.target === els.cliConsoleModal) closeCliConsoleModal();
+  });
+  els.cliConsolePerm.addEventListener('change', (e) => {
+    const mode = e.target.value === 'auto_all' ? 'auto_all' : 'safe';
+    configureCliConsoleSession({ permissionMode: mode });
+  });
+  els.btnCliConsoleAutowake.addEventListener('click', () => {
+    const sess = getCliConsoleTargetSession();
+    if (!sess) return;
+    configureCliConsoleSession({ autoWake: !Boolean(sess.cliAutoWake) });
+  });
+  els.btnCliConsoleCopyCmd.addEventListener('click', () => {
+    const sess = getCliConsoleTargetSession();
+    if (!sess?.conversationId) return;
+    copyCliTerminalCommand(`agy -r ${sess.conversationId}`, '复制恢复终端命令');
+  });
+  els.btnCliConsoleStop.addEventListener('click', () => {
+    const sess = getCliConsoleTargetSession();
+    if (sess) stopCliWorker(sess);
+  });
+  els.btnCliConsoleSend.addEventListener('click', sendCliConsoleInstruction);
+  els.cliConsoleInput.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+      e.preventDefault();
+      sendCliConsoleInstruction();
+    }
+  });
+
   document.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
@@ -4997,7 +6183,10 @@ function wireEvents() {
     }
 
     if (e.key !== 'Escape') return;
-    if (!els.lockModal.hidden) closeLockModal();
+    if (!els.cliConsoleModal.hidden) closeCliConsoleModal();
+    else if (!els.cliImportModal.hidden) closeCliImportModal();
+    else if (!els.cliSpawnModal.hidden) closeCliSpawnModal();
+    else if (!els.lockModal.hidden) closeLockModal();
     else if (!els.playbookModal.hidden) closePlaybookModal();
     else if (!els.wakeupModal.hidden) closeWakeupModal();
     else if (!els.channelModal.hidden) closeChannelModal();
@@ -5025,7 +6214,7 @@ function wireEvents() {
   });
 }
 
-const app = new App({ name: '多会话同步控制台', version: '2.0.0' }, {});
+const app = new App({ name: '多会话同步控制台', version: '3.0.0' }, {});
 
 // Register all SDK handlers BEFORE connect() so no host notification is missed.
 app.ontoolinput = (params) => {

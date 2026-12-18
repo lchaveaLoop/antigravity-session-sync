@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -6,7 +7,8 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { after, describe, it } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { isPidAlive, killProcessTree } from '../lib/cli-runner.mjs';
 import { normalizeWorkspaceKey } from '../lib/store.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -28,6 +30,7 @@ const EXPECTED_RUNTIME_FILES = [
   'scripts/cli.mjs',
   'rules/AGENTS.md',
   'skills/session-sync/SKILL.md',
+  'lib/cli-runner.mjs',
   'lib/mcp-stdio.mjs',
   'lib/store.mjs',
 ];
@@ -50,6 +53,7 @@ const EXPECTED_DEV_ONLY_PATHS = [
 
 const tempDirs = [];
 const activeWatchChildren = new Set();
+const trackedCliPids = new Set();
 
 function createTempDir(prefix = 'session-sync-ui-') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -62,6 +66,14 @@ function buildIsolatedEnv(dataDir, extraEnv = {}) {
   delete env.PLUGIN_DATA;
   delete env.ANTIGRAVITY_CONVERSATION_ID;
   delete env.SESSION_SYNC_DASHBOARD_HTML;
+  delete env.SESSION_SYNC_AGY_BIN;
+  delete env.SESSION_SYNC_CLI_SUMMARY_DB;
+  delete env.SESSION_SYNC_SKIP_MODEL_PROBE;
+  delete env.SESSION_SYNC_DISABLE_AUTO_WAKE;
+  delete env.SESSION_SYNC_RUNTIME;
+  delete env.SESSION_SYNC_CLI_MANAGED;
+  delete env.SESSION_SYNC_INIT_ALIAS;
+  delete env.SESSION_SYNC_INIT_CHANNEL;
   if (dataDir === null) {
     delete env.SESSION_SYNC_DATA_DIR;
   } else {
@@ -243,6 +255,220 @@ function collectRelFiles(rootDir, currentDir = rootDir, out = []) {
   return out;
 }
 
+function createMockAgyFixture(dir) {
+  const mockAgyPath = path.join(dir, 'mock-agy.mjs');
+  const traceFile = path.join(dir, 'mock-agy-trace.jsonl');
+  const script = `import crypto from 'node:crypto';
+import fs from 'node:fs';
+
+const args = process.argv.slice(2);
+const traceFile = process.env.MOCK_AGY_TRACE_FILE || '';
+const appendTrace = (entry) => {
+  if (!traceFile) return;
+  fs.appendFileSync(traceFile, JSON.stringify({ ...entry, pid: process.pid, ts: Date.now() }) + '\\n', 'utf8');
+};
+
+if (args[0] === 'models') {
+  appendTrace({ cmd: 'models', args, cwd: process.cwd() });
+  process.stdout.write([
+    'Fetching models...',
+    'gemini-4-hydrogen-low\\tGemini 4 Hydrogen (Low)',
+    'gemini-4-hydrogen-xhigh\\tGemini 4 Hydrogen (XHigh)',
+    'claude-sonnet-4\\tClaude Sonnet 4',
+    '',
+  ].join('\\n'));
+} else {
+  let resumeId = '';
+  let prompt = '';
+  let model = '';
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '-r' && args[i + 1]) {
+      resumeId = args[++i];
+    } else if (args[i] === '-p' && args[i + 1]) {
+      prompt = args[++i];
+    } else if (args[i] === '--model' && args[i + 1]) {
+      model = args[++i];
+    }
+  }
+  const cid = resumeId || ('cli-mock-' + crypto.randomBytes(4).toString('hex'));
+  appendTrace({
+    cmd: 'turn',
+    cid,
+    resumeId,
+    model,
+    args,
+    cwd: process.cwd(),
+    runtime: process.env.SESSION_SYNC_RUNTIME || '',
+    cliManaged: process.env.SESSION_SYNC_CLI_MANAGED || '',
+    dataDir: process.env.SESSION_SYNC_DATA_DIR || '',
+  });
+
+  process.stdout.write(JSON.stringify({ event: 'init', conversation_id: cid }) + '\\n');
+
+  if (prompt.includes('[[SLOW_TURN]]')) {
+    process.stdout.write(JSON.stringify({
+      event: 'step_update',
+      step_update: {
+        conversation_id: cid,
+        step_type: 'tool',
+        state: 'ACTIVE',
+        tool_name: 'mcp_session-sync_bus_sync_read',
+        tool_info: { name: 'sync_read', parameters: { unreadOnly: true } },
+      },
+    }) + '\\n');
+    const keepAlive = setTimeout(() => {}, 25000);
+    const stopNow = () => {
+      clearTimeout(keepAlive);
+      process.exit(0);
+    };
+    process.on('SIGTERM', stopNow);
+    process.on('SIGINT', stopNow);
+    if (process.platform === 'win32') {
+      process.on('SIGBREAK', stopNow);
+    }
+  } else {
+    const echoMatches = [...prompt.matchAll(/\\[\\[ECHO:([^\\]\\s]+)\\]\\]/g)];
+    const echoTag = echoMatches.at(-1)?.[1] || '';
+    const responseText = echoTag
+      ? ('MOCK_REPLY:' + echoTag + ':' + cid.slice(0, 8))
+      : (resumeId ? ('MOCK_WAKE_OK:' + cid.slice(0, 8)) : ('MOCK_SPAWN_OK:' + cid.slice(0, 8)));
+
+    const lines = [
+      {
+        event: 'step_update',
+        step_update: {
+          conversation_id: cid,
+          step_type: 'tool',
+          state: 'ACTIVE',
+          tool_name: 'mcp_session-sync_bus_sync_read',
+          tool_info: { name: 'sync_read', parameters: { unreadOnly: true } },
+        },
+      },
+      {
+        event: 'step_update',
+        step_update: {
+          conversation_id: cid,
+          step_type: 'tool',
+          state: 'DONE',
+          duration_seconds: 0.12,
+          tool_name: 'mcp_session-sync_bus_sync_read',
+          tool_info: { name: 'sync_read', output: 'ok' },
+        },
+      },
+      {
+        event: 'step_update',
+        step_update: {
+          conversation_id: cid,
+          step_type: 'agent_response',
+          text_delta: responseText,
+        },
+      },
+      {
+        event: 'result',
+        result: {
+          conversation_id: cid,
+          status: 'SUCCESS',
+          response: responseText,
+          duration_seconds: 0.15,
+          usage: { total_tokens: 42 },
+        },
+      },
+    ];
+    process.stdout.write(lines.map((item) => JSON.stringify(item)).join('\\n') + '\\n');
+  }
+}
+`;
+  fs.writeFileSync(mockAgyPath, script, 'utf8');
+  return { mockAgyPath, traceFile };
+}
+
+function readMockTrace(traceFile) {
+  if (!traceFile || !fs.existsSync(traceFile)) return [];
+  const raw = fs.readFileSync(traceFile, 'utf8');
+  const rows = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      rows.push(JSON.parse(trimmed));
+    } catch {
+      // ignore partial line during concurrent write
+    }
+  }
+  return rows;
+}
+
+function createCliSummaryDbFixture(dbPath, rows) {
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        app_data_dir TEXT,
+        title TEXT,
+        preview TEXT,
+        step_count INTEGER,
+        last_modified_time TEXT,
+        workspace_uris TEXT,
+        status TEXT,
+        parent_conversation_id TEXT,
+        killed INTEGER DEFAULT 0
+      );
+    `);
+    const ins = db.prepare(`
+      INSERT INTO conversation_summaries (
+        conversation_id, app_data_dir, title, preview, step_count,
+        last_modified_time, workspace_uris, status, parent_conversation_id, killed
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    for (const r of rows) {
+      ins.run(
+        r.conversation_id,
+        r.app_data_dir ?? 'antigravity-cli',
+        r.title ?? '',
+        r.preview ?? '',
+        r.step_count ?? 0,
+        r.last_modified_time ?? '',
+        r.workspace_uris ?? '',
+        r.status ?? 'IDLE',
+        r.parent_conversation_id ?? null,
+        r.killed ?? 0
+      );
+    }
+  } finally {
+    db.close();
+  }
+}
+
+async function trackAndVerifyNoStrayCliProcesses(dataDir, traceFile) {
+  const traceRows = readMockTrace(traceFile);
+  for (const row of traceRows) {
+    if (Number.isInteger(row?.pid) && row.pid > 0) {
+      trackedCliPids.add(row.pid);
+    }
+  }
+  const dbPath = path.join(dataDir, 'sync.db');
+  if (fs.existsSync(dbPath)) {
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      for (const row of db.prepare('SELECT cli_active_pid FROM sessions WHERE cli_active_pid > 0').all()) {
+        trackedCliPids.add(Number(row.cli_active_pid));
+      }
+      for (const row of db.prepare('SELECT pid FROM cli_jobs WHERE pid > 0').all()) {
+        trackedCliPids.add(Number(row.pid));
+      }
+    } finally {
+      db.close();
+    }
+  }
+  await waitForCondition(() => {
+    for (const pid of trackedCliPids) {
+      if (isPidAlive(pid)) return false;
+    }
+    return true;
+  }, { timeoutMs: 6000, intervalMs: 50, label: 'all CLI worker and mock-agy PIDs to exit' });
+}
+
 class McpStdioClient {
   constructor(dataDir, framing = 'ndjson', extraEnv = {}) {
     this.framing = framing;
@@ -395,6 +621,13 @@ after(() => {
   }
   activeWatchChildren.clear();
 
+  for (const pid of trackedCliPids) {
+    if (isPidAlive(pid)) {
+      killProcessTree(pid);
+    }
+  }
+  trackedCliPids.clear();
+
   for (const dir of tempDirs) {
     try {
       fs.rmSync(dir, { recursive: true, force: true });
@@ -405,19 +638,19 @@ after(() => {
 });
 
 describe('MCP App protocol, resources, and UI tools suite', () => {
-  it('advertises resources capability, registers 10 eager agent tools + sync_dashboard + 19 app_* tools (30 total), and serves self-contained Chinese dashboard HTML', async () => {
+  it('advertises resources capability, registers 10 eager agent tools + sync_dashboard + 26 app_* tools (37 total), and serves self-contained Chinese dashboard HTML', async () => {
     const dataDir = createTempDir('ui-proto-meta-');
     const client = new McpStdioClient(dataDir, 'ndjson');
     try {
       const init = await client.initialize();
-      assert.equal(init.serverInfo?.version, '2.0.0');
+      assert.equal(init.serverInfo?.version, '3.0.0');
       assert.ok(init.capabilities && typeof init.capabilities.tools === 'object', 'capabilities.tools must be advertised');
       assert.ok(init.capabilities && typeof init.capabilities.resources === 'object', 'capabilities.resources must be advertised');
 
       const pluginJson = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'plugin.json'), 'utf8'));
       const pkgJson = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'package.json'), 'utf8'));
-      assert.equal(pluginJson.version, '2.0.0');
-      assert.equal(pkgJson.version, '2.0.0');
+      assert.equal(pluginJson.version, '3.0.0');
+      assert.equal(pkgJson.version, '3.0.0');
 
       const mcpConfig = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'mcp_config.json'), 'utf8'));
       const eagerTools = mcpConfig?.mcpServers?.bus?.tools || {};
@@ -483,15 +716,24 @@ describe('MCP App protocol, resources, and UI tools suite', () => {
         'app_set_ui_pref',
         'app_acquire_lock',
         'app_apply_playbook',
+        'app_cli_environment',
+        'app_discover_cli_sessions',
+        'app_spawn_cli_worker',
+        'app_import_cli_session',
+        'app_configure_cli_session',
+        'app_stop_cli_worker',
+        'app_get_cli_logs',
       ];
       for (const appToolName of expectedAppTools) {
         const tool = byName.get(appToolName);
         assert.ok(tool, `missing app-only tool ${appToolName}`);
         assert.deepStrictEqual(tool._meta?.ui?.visibility, ['app'], `${appToolName} must set _meta.ui.visibility: ['app']`);
       }
-      assert.equal(tools.filter((t) => t.name.startsWith('app_')).length, 19, 'must expose exact 19 app_* tools');
-      assert.equal(tools.length, 30, 'must expose exact 30 tools total (10 agent + sync_dashboard + 19 app_*)');
+      assert.equal(tools.filter((t) => t.name.startsWith('app_')).length, 26, 'must expose exact 26 app_* tools');
+      assert.equal(tools.length, 37, 'must expose exact 37 tools total (10 agent + sync_dashboard + 26 app_*)');
       assert.deepStrictEqual(byName.get('app_stop_watch')?.inputSchema?.required, ['conversationId']);
+      assert.deepStrictEqual(byName.get('app_import_cli_session')?.inputSchema?.required, ['conversationId']);
+      assert.deepStrictEqual(byName.get('app_configure_cli_session')?.inputSchema?.required, ['conversationId']);
 
       const listResResp = await client.request('resources/list', {});
       assert.equal(listResResp.error, undefined);
@@ -563,6 +805,7 @@ describe('MCP App protocol, resources, and UI tools suite', () => {
       assert.ok(dash.structuredContent.channels.some((c) => c.name === 'global'), 'empty DB snapshot must include global channel');
       assert.ok(Array.isArray(dash.structuredContent.sessions));
       assert.ok(Array.isArray(dash.structuredContent.messages));
+      assert.ok(Array.isArray(dash.structuredContent.activeCliJobs));
       assert.deepStrictEqual(dash.structuredContent.uiPrefs, {
         onboardingDismissed: false,
         collapseFileEdits: true,
@@ -1142,13 +1385,13 @@ describe('Phase 3 Form A MCP App channels & topics protocol suite', () => {
 });
 
 describe('install.mjs runtime packaging suite', () => {
-  it('installs exact 12 runtime files including dist/dashboard.html and excludes/prunes all dev-only paths', async () => {
+  it('installs exact 13 runtime files including dist/dashboard.html and lib/cli-runner.mjs and excludes/prunes all dev-only paths', async () => {
     const dryRunRes = await runNodeScript([INSTALL_SCRIPT, '--dry-run'], { dataDir: null });
     assert.equal(dryRunRes.code, 0, `install --dry-run failed: ${dryRunRes.stderr}`);
     const dryJson = JSON.parse(dryRunRes.stdout.trim());
     assert.equal(dryJson.ok, true);
     assert.equal(dryJson.dryRun, true);
-    assert.equal(dryJson.copiedCount, 12);
+    assert.equal(dryJson.copiedCount, 13);
     assert.deepStrictEqual([...dryJson.copiedFiles].sort(), [...EXPECTED_RUNTIME_FILES].sort());
 
     const targetDir = createTempDir('install-target-');
@@ -1180,7 +1423,7 @@ describe('install.mjs runtime packaging suite', () => {
     const installJson = JSON.parse(installRes.stdout.trim());
     assert.equal(installJson.ok, true);
     assert.equal(installJson.dryRun, false);
-    assert.equal(installJson.copiedCount, 12);
+    assert.equal(installJson.copiedCount, 13);
     assert.deepStrictEqual([...installJson.copiedFiles].sort(), [...EXPECTED_RUNTIME_FILES].sort());
     assert.deepStrictEqual([...installJson.prunedPaths].sort(), [...EXPECTED_DEV_ONLY_PATHS].sort());
 
@@ -1974,6 +2217,640 @@ describe('v2.0.0 MCP App uiPrefs, human-ui locks, and collaboration playbooks pr
       assert.equal(db.prepare('SELECT COUNT(*) AS c FROM tasks').get().c, 12);
     } finally {
       db.close();
+    }
+  });
+});
+
+describe('v3.0.0 MCP App agy CLI orchestration protocol suite', () => {
+  it('app_cli_environment probes/caches mock agy models and app_discover_cli_sessions filters conversation_summaries + tracks alreadyImported', async () => {
+    const dataDir = createTempDir('ui-proto-v3-env-');
+    const mockDir = createTempDir('ui-proto-v3-mock-');
+    const ws1 = path.join(createTempDir('ui-proto-v3-ws1-'), 'CliDiscOne');
+    const ws2 = path.join(createTempDir('ui-proto-v3-ws2-'), 'CliDiscTwo');
+    fs.mkdirSync(ws1, { recursive: true });
+    fs.mkdirSync(ws2, { recursive: true });
+
+    const { mockAgyPath, traceFile } = createMockAgyFixture(mockDir);
+    const summaryDbPath = path.join(mockDir, 'conversation_summaries.db');
+    createCliSummaryDbFixture(summaryDbPath, [
+      {
+        conversation_id: 'cli-conv-disc-111',
+        app_data_dir: 'antigravity-cli',
+        title: '重构 SQLite 存储层',
+        preview: '分析 WAL 与锁机制',
+        step_count: 14,
+        last_modified_time: '2026-12-18T09:00:00Z',
+        workspace_uris: JSON.stringify([pathToFileURL(ws1).href]),
+        status: 'IDLE',
+        parent_conversation_id: '',
+        killed: 0,
+      },
+      {
+        conversation_id: 'cli-conv-disc-222',
+        app_data_dir: 'antigravity-cli',
+        title: '',
+        preview: '修复 E2E 竞态超时问题',
+        step_count: 7,
+        last_modified_time: '2026-12-18T08:30:00Z',
+        workspace_uris: pathToFileURL(ws2).href,
+        status: 'DONE',
+        parent_conversation_id: null,
+        killed: 0,
+      },
+      {
+        conversation_id: 'desktop-conv-ignored',
+        app_data_dir: 'antigravity',
+        title: 'Desktop session',
+        last_modified_time: '2026-12-18T09:10:00Z',
+        killed: 0,
+      },
+      {
+        conversation_id: 'cli-conv-killed-ignored',
+        app_data_dir: 'antigravity-cli',
+        title: 'Killed CLI session',
+        last_modified_time: '2026-12-18T09:11:00Z',
+        killed: 1,
+      },
+      {
+        conversation_id: 'cli-subagent-ignored',
+        app_data_dir: 'antigravity-cli',
+        title: 'Subagent CLI session',
+        last_modified_time: '2026-12-18T09:12:00Z',
+        parent_conversation_id: 'cli-conv-disc-111',
+        killed: 0,
+      },
+    ]);
+
+    const client = new McpStdioClient(dataDir, 'ndjson', {
+      SESSION_SYNC_AGY_BIN: mockAgyPath,
+      SESSION_SYNC_CLI_SUMMARY_DB: summaryDbPath,
+      MOCK_AGY_TRACE_FILE: traceFile,
+    });
+    try {
+      await client.initialize();
+
+      // 1. app_cli_environment probes models + discoverableCount
+      const envRes1 = await client.callTool('app_cli_environment', {});
+      assert.equal(envRes1.isError, false, envRes1.text);
+      const cliEnv = envRes1.structuredContent.cliEnv;
+      assert.equal(envRes1.structuredContent.ok, true);
+      assert.equal(cliEnv.installed, true);
+      assert.equal(cliEnv.agyBin, path.resolve(mockAgyPath));
+      assert.equal(cliEnv.safeSettingsReady, true);
+      assert.equal(cliEnv.discoverableCount, 2);
+      assert.deepStrictEqual(cliEnv.models, [
+        { id: 'gemini-4-hydrogen-low', label: 'Gemini 4 Hydrogen (Low)' },
+        { id: 'gemini-4-hydrogen-xhigh', label: 'Gemini 4 Hydrogen (XHigh)' },
+        { id: 'claude-sonnet-4', label: 'Claude Sonnet 4' },
+      ]);
+      assert.equal(readMockTrace(traceFile).filter((r) => r.cmd === 'models').length, 1);
+
+      // Cached call does not re-spawn mock agy models
+      const envResCached = await client.callTool('app_cli_environment', {});
+      assert.equal(envResCached.isError, false);
+      assert.equal(envResCached.structuredContent.cliEnv.models.length, 3);
+      assert.equal(readMockTrace(traceFile).filter((r) => r.cmd === 'models').length, 1);
+
+      // refresh: true forces re-probe
+      const envResRefresh = await client.callTool('app_cli_environment', { refresh: true });
+      assert.equal(envResRefresh.isError, false);
+      assert.equal(readMockTrace(traceFile).filter((r) => r.cmd === 'models').length, 2);
+
+      // 2. app_discover_cli_sessions returns sorted non-killed root antigravity-cli sessions
+      const discRes = await client.callTool('app_discover_cli_sessions', { limit: 10 });
+      assert.equal(discRes.isError, false, discRes.text);
+      const localSessions = discRes.structuredContent.localSessions;
+      assert.equal(discRes.structuredContent.ok, true);
+      assert.equal(localSessions.length, 2);
+
+      const first = localSessions[0];
+      assert.equal(first.conversationId, 'cli-conv-disc-111');
+      assert.equal(first.shortId, 'cli-co');
+      assert.equal(first.title, '重构 SQLite 存储层');
+      assert.equal(first.preview, '分析 WAL 与锁机制');
+      assert.equal(first.stepCount, 14);
+      assert.equal(normalizeWorkspaceKey(first.workspace), normalizeWorkspaceKey(ws1));
+      assert.equal(first.alreadyImported, false);
+      assert.equal(first.cliAutoWake, false);
+      assert.equal(first.runState, 'idle');
+
+      const second = localSessions[1];
+      assert.equal(second.conversationId, 'cli-conv-disc-222');
+      assert.equal(second.title, '修复 E2E 竞态超时问题');
+      assert.equal(normalizeWorkspaceKey(second.workspace), normalizeWorkspaceKey(ws2));
+      assert.equal(second.alreadyImported, false);
+
+      // limit parameter bounds results
+      const discLimited = await client.callTool('app_discover_cli_sessions', { limit: 1 });
+      assert.equal(discLimited.structuredContent.localSessions.length, 1);
+      assert.equal(discLimited.structuredContent.localSessions[0].conversationId, 'cli-conv-disc-111');
+
+      // 3. Import first session (without wakePrompt) -> alreadyImported flips to true
+      const importRes = await client.callTool('app_import_cli_session', {
+        conversationId: 'cli-conv-disc-111',
+        alias: 'SQLite-CLI',
+        workspace: ws1,
+        autoWake: false,
+      });
+      assert.equal(importRes.isError, false, importRes.text);
+      assert.equal(importRes.structuredContent.session.runtime, 'cli');
+      assert.equal(importRes.structuredContent.session.cliAutoWake, false);
+
+      const discAfter = await client.callTool('app_discover_cli_sessions', { limit: 10 });
+      const afterFirst = discAfter.structuredContent.localSessions.find((s) => s.conversationId === 'cli-conv-disc-111');
+      const afterSecond = discAfter.structuredContent.localSessions.find((s) => s.conversationId === 'cli-conv-disc-222');
+      assert.equal(afterFirst?.alreadyImported, true);
+      assert.equal(afterFirst?.alias, 'SQLite-CLI');
+      assert.equal(afterFirst?.cliAutoWake, false);
+      assert.equal(afterFirst?.runState, 'idle');
+      assert.equal(afterSecond?.alreadyImported, false);
+    } finally {
+      await trackAndVerifyNoStrayCliProcesses(dataDir, traceFile);
+      await client.close();
+    }
+  });
+
+  it('app_import_cli_session (with wakePrompt), app_configure_cli_session, and cli_ready delivery receipt transitions on app_post_message & app_apply_playbook', async () => {
+    const dataDir = createTempDir('ui-proto-v3-import-');
+    const mockDir = createTempDir('ui-proto-v3-import-mock-');
+    const ws = path.join(createTempDir('ui-proto-v3-import-ws-'), 'ImportWakeRepo');
+    fs.mkdirSync(ws, { recursive: true });
+    const { mockAgyPath, traceFile } = createMockAgyFixture(mockDir);
+
+    const desktopId = 'conv-v3-desktop-peer';
+    const startDesktop = await runHook('SessionStart', {
+      conversationId: desktopId,
+      workspacePaths: [ws],
+      cwd: ws,
+      modelName: 'pro',
+    }, dataDir);
+    const wsChannel = /channels=([^\s|]+)/.exec(assertStrictInjectSteps(startDesktop, 'SessionStart v3 desktop'))?.[1];
+    assert.ok(wsChannel && wsChannel.startsWith('ws:importwakerepo-'));
+    await runHook('Stop', {
+      conversationId: desktopId,
+      workspacePaths: [ws],
+      terminationReason: 'NO_TOOL_CALL',
+      continuationActive: false,
+    }, dataDir);
+
+    const cliCid = 'cli-imported-wake-101';
+    const cliTopicCid = 'cli-imported-topic-202';
+
+    const client = new McpStdioClient(dataDir, 'ndjson', {
+      SESSION_SYNC_AGY_BIN: mockAgyPath,
+      MOCK_AGY_TRACE_FILE: traceFile,
+    });
+    try {
+      await client.initialize();
+
+      // Validation errors
+      assert.equal((await client.callTool('app_import_cli_session', { conversationId: '   ' })).isError, true);
+      assert.equal((await client.callTool('app_configure_cli_session', { conversationId: '' })).isError, true);
+      assert.equal((await client.callTool('app_configure_cli_session', { conversationId: 'missing-cli-999' })).isError, true);
+
+      // 1. app_import_cli_session with wakePrompt triggers detached wakeup
+      const importRes = await client.callTool('app_import_cli_session', {
+        conversationId: cliCid,
+        alias: 'CLI助手',
+        workspace: ws,
+        channel: wsChannel,
+        autoWake: true,
+        permissionMode: 'safe',
+        model: 'gemini-4-hydrogen-low',
+        wakePrompt: '[[ECHO:IMPORT_WAKE_OK]] 请立即报到',
+      });
+      assert.equal(importRes.isError, false, importRes.text);
+      const impSc = importRes.structuredContent;
+      assert.equal(impSc.ok, true);
+      assert.equal(impSc.session.conversationId, cliCid);
+      assert.equal(impSc.session.runtime, 'cli');
+      assert.equal(impSc.session.cliManaged, true);
+      assert.equal(impSc.session.cliAutoWake, true);
+      assert.equal(impSc.session.cliPermissionMode, 'safe');
+      assert.equal(impSc.session.cliModel, 'gemini-4-hydrogen-low');
+      assert.deepStrictEqual(impSc.autoWake?.wokenIds, [cliCid]);
+
+      const afterImportWake = await waitForCondition(async () => {
+        const snap = await client.callTool('app_get_snapshot', { channel: wsChannel });
+        const sess = snap.structuredContent.sessions.find((s) => s.conversationId === cliCid);
+        const reply = snap.structuredContent.messages.find(
+          (m) => m.senderId === cliCid && m.body.includes('MOCK_REPLY:IMPORT_WAKE_OK:')
+        );
+        if (sess && sess.runState === 'cli_ready' && sess.cliActivePid === 0 && reply) {
+          return { snap: snap.structuredContent, sess, reply };
+        }
+        return null;
+      }, { timeoutMs: 10000, intervalMs: 60, label: 'import wakePrompt detached worker completion' });
+
+      assert.equal(afterImportWake.sess.isCliReady, true);
+      assert.equal(afterImportWake.sess.status, 'online');
+      const wakePromptMsg = afterImportWake.snap.messages.find(
+        (m) => m.senderId === 'human-ui' && m.body.includes('[[ECHO:IMPORT_WAKE_OK]]')
+      );
+      assert.equal(wakePromptMsg?.delivery?.state, 'delivered');
+      assert.deepStrictEqual(wakePromptMsg?.delivery?.deliveredAliases, ['CLI助手']);
+
+      // Verify CLI logs & safe settings & args passed to mock-agy
+      const importLogs = await client.callTool('app_get_cli_logs', { conversationId: cliCid });
+      assert.equal(importLogs.isError, false);
+      const kinds = importLogs.structuredContent.events.map((e) => e.kind);
+      assert.ok(kinds.includes('init'));
+      assert.ok(kinds.includes('wake_init'));
+      assert.ok(kinds.includes('tool_start'));
+      assert.ok(kinds.includes('tool_done'));
+      assert.ok(kinds.includes('result'));
+
+      const firstTrace = readMockTrace(traceFile).find((r) => r.cmd === 'turn' && r.cid === cliCid);
+      assert.ok(firstTrace);
+      assert.ok(firstTrace.args.includes('-r') && firstTrace.args.includes(cliCid));
+      assert.ok(firstTrace.args.includes('--model') && firstTrace.args.includes('gemini-4-hydrogen-low'));
+      assert.ok(firstTrace.args.includes('--mode') && firstTrace.args.includes('accept-edits'));
+      assert.equal(firstTrace.runtime, 'cli');
+      assert.equal(firstTrace.cliManaged, '1');
+      const safeSettings = JSON.parse(fs.readFileSync(path.join(dataDir, 'cli-safe-settings.json'), 'utf8'));
+      assert.deepStrictEqual(safeSettings.permissions.allow, ['mcp(session-sync_bus/*)', 'mcp(agy-fast_fast/*)']);
+
+      // 2. app_configure_cli_session: toggle autoWake=false, switch permissionMode=auto_all, reset model=''
+      const cfgOff = await client.callTool('app_configure_cli_session', {
+        conversationId: cliCid,
+        autoWake: false,
+        permissionMode: 'auto_all',
+        model: '',
+        alias: 'CLI助手-静默',
+      });
+      assert.equal(cfgOff.isError, false, cfgOff.text);
+      assert.equal(cfgOff.structuredContent.session.cliAutoWake, false);
+      assert.equal(cfgOff.structuredContent.session.cliPermissionMode, 'auto_all');
+      assert.equal(cfgOff.structuredContent.session.cliModel, '');
+      assert.equal(cfgOff.structuredContent.session.alias, 'CLI助手-静默');
+      assert.equal(cfgOff.structuredContent.session.runState, 'idle');
+      assert.equal(cfgOff.structuredContent.session.isCliReady, false);
+
+      // Sending while autoWake=false must stay queued_idle with 0 wakeups
+      const traceCountBeforeOff = readMockTrace(traceFile).length;
+      const postWhileOff = await client.callTool('app_post_message', {
+        channel: wsChannel,
+        to: cliCid,
+        priority: 'urgent',
+        message: '静默配置不应唤醒',
+      });
+      assert.equal(postWhileOff.isError, false);
+      assert.deepStrictEqual(postWhileOff.structuredContent.autoWake.wokenIds, []);
+      assert.equal(postWhileOff.structuredContent.published.delivery.state, 'queued_idle');
+      assert.equal(postWhileOff.structuredContent.published.delivery.pendingIdleCount, 1);
+      await delay(200);
+      assert.equal(readMockTrace(traceFile).length, traceCountBeforeOff);
+
+      // Re-enable autoWake=true -> returns to cli_ready
+      const cfgOn = await client.callTool('app_configure_cli_session', {
+        conversationId: cliCid,
+        autoWake: true,
+        alias: 'CLI助手',
+      });
+      assert.equal(cfgOn.isError, false);
+      assert.equal(cfgOn.structuredContent.session.cliAutoWake, true);
+      assert.equal(cfgOn.structuredContent.session.runState, 'cli_ready');
+      assert.equal(cfgOn.structuredContent.session.isCliReady, true);
+
+      // 3. cli_ready delivery receipt transition on app_post_message (pending_wakeup -> delivered)
+      const postWake = await client.callTool('app_post_message', {
+        channel: wsChannel,
+        to: cliCid,
+        priority: 'urgent',
+        message: '[[ECHO:POST_WAKE_OK]] 确认接口参数',
+      });
+      assert.equal(postWake.isError, false, postWake.text);
+      const postSeq = postWake.structuredContent.published.seq;
+      assert.equal(postWake.structuredContent.published.delivery.state, 'pending_wakeup');
+      assert.equal(postWake.structuredContent.published.delivery.pendingWatchableCount, 1);
+      assert.equal(postWake.structuredContent.published.delivery.pendingIdleCount, 0);
+      assert.deepStrictEqual(postWake.structuredContent.published.delivery.pendingAliases, ['CLI助手']);
+      assert.deepStrictEqual(postWake.structuredContent.autoWake.wokenIds, [cliCid]);
+
+      const afterPostWake = await waitForCondition(async () => {
+        const snap = await client.callTool('app_get_snapshot', { channel: wsChannel });
+        const sess = snap.structuredContent.sessions.find((s) => s.conversationId === cliCid);
+        const targetMsg = snap.structuredContent.messages.find((m) => m.seq === postSeq);
+        const reply = snap.structuredContent.messages.find(
+          (m) => m.senderId === cliCid && m.body.includes('MOCK_REPLY:POST_WAKE_OK:')
+        );
+        if (sess && sess.runState === 'cli_ready' && sess.cliActivePid === 0 && targetMsg?.delivery?.state === 'delivered' && reply) {
+          return { snap: snap.structuredContent, targetMsg, reply };
+        }
+        return null;
+      }, { timeoutMs: 10000, intervalMs: 60, label: 'app_post_message cli_ready delivery transition' });
+
+      assert.equal(afterPostWake.targetMsg.delivery.deliveredCount, 1);
+      assert.equal(afterPostWake.targetMsg.delivery.pendingCount, 0);
+      assert.deepStrictEqual(afterPostWake.targetMsg.delivery.deliveredAliases, ['CLI助手']);
+
+      // Latest mock turn used --dangerously-skip-permissions and omitted --model after config reset
+      const latestTurnTrace = readMockTrace(traceFile).filter((r) => r.cmd === 'turn' && r.cid === cliCid).at(-1);
+      assert.ok(latestTurnTrace.args.includes('--dangerously-skip-permissions'));
+      assert.equal(latestTurnTrace.args.includes('--model'), false);
+
+      // 4. cli_ready delivery receipt transition on app_apply_playbook
+      const pbRes = await client.callTool('app_apply_playbook', {
+        playbookId: 'coder_reviewer',
+        channel: wsChannel,
+        memberIds: [cliCid],
+        customGoal: '[[ECHO:PB_WAKE_OK]] 审查认证链路',
+      });
+      assert.equal(pbRes.isError, false, pbRes.text);
+      const pbSc = pbRes.structuredContent;
+      assert.equal(pbSc.ok, true);
+      assert.deepStrictEqual(pbSc.autoWake?.wokenIds, [cliCid]);
+      const pbTopicId = pbSc.applied.topic.topicId;
+      const pbKickoffSeq = pbSc.applied.kickoffSeq;
+
+      const afterPbWake = await waitForCondition(async () => {
+        const snap = await client.callTool('app_get_snapshot', { topicId: pbTopicId });
+        const sess = snap.structuredContent.sessions.find((s) => s.conversationId === cliCid);
+        const kickoffMsg = snap.structuredContent.messages.find((m) => m.seq === pbKickoffSeq);
+        const reply = snap.structuredContent.messages.find(
+          (m) => m.senderId === cliCid && m.topicId === pbTopicId && m.body.includes('MOCK_REPLY:PB_WAKE_OK:')
+        );
+        if (sess && sess.runState === 'cli_ready' && sess.cliActivePid === 0 && kickoffMsg?.delivery?.state === 'delivered' && reply) {
+          return { kickoffMsg, reply };
+        }
+        return null;
+      }, { timeoutMs: 10000, intervalMs: 60, label: 'app_apply_playbook cli_ready delivery transition' });
+
+      assert.equal(afterPbWake.kickoffMsg.delivery.deliveredCount, 1);
+      assert.equal(afterPbWake.kickoffMsg.delivery.pendingCount, 0);
+      assert.deepStrictEqual(afterPbWake.kickoffMsg.delivery.deliveredAliases, ['CLI助手']);
+
+      // 5. Importing another CLI session directly into a topic without passing channel resolves topic channel cleanly
+      const topicImportRes = await client.callTool('app_import_cli_session', {
+        conversationId: cliTopicCid,
+        alias: '话题接管CLI',
+        topicId: pbTopicId,
+        wakePrompt: '[[ECHO:TOPIC_IMPORT_OK]] 接管话题复核',
+      });
+      assert.equal(topicImportRes.isError, false, topicImportRes.text);
+      assert.deepStrictEqual(topicImportRes.structuredContent.autoWake?.wokenIds, [cliTopicCid]);
+
+      const topicImportAfter = await waitForCondition(async () => {
+        const snap = await client.callTool('app_get_snapshot', { topicId: pbTopicId });
+        const sess = snap.structuredContent.sessions.find((s) => s.conversationId === cliTopicCid);
+        const topicMeta = snap.structuredContent.topics.find((t) => t.topicId === pbTopicId);
+        const reply = snap.structuredContent.messages.find(
+          (m) => m.senderId === cliTopicCid && m.topicId === pbTopicId && m.body.includes('MOCK_REPLY:TOPIC_IMPORT_OK:')
+        );
+        return sess && sess.runState === 'cli_ready' && sess.cliActivePid === 0 && reply
+          ? { topicMeta, reply }
+          : null;
+      }, { timeoutMs: 10000, intervalMs: 60, label: 'topic import wakePrompt completion' });
+      assert.ok(topicImportAfter.topicMeta?.memberIds.includes(cliTopicCid));
+      const topicImportLogs = await client.callTool('app_get_cli_logs', { conversationId: cliTopicCid });
+      assert.ok(topicImportLogs.structuredContent.events.some((e) => e.kind === 'wake_init' && e.detail.includes('TOPIC_IMPORT_OK')));
+    } finally {
+      await trackAndVerifyNoStrayCliProcesses(dataDir, traceFile);
+      await client.close();
+    }
+  });
+
+  it('app_spawn_cli_worker (single + workers squad), cli_jobs lifecycle, app_get_cli_logs, and app_stop_cli_worker leave 0 stray processes', async () => {
+    const dataDir = createTempDir('ui-proto-v3-spawn-');
+    const mockDir = createTempDir('ui-proto-v3-spawn-mock-');
+    const ws = path.join(createTempDir('ui-proto-v3-spawn-ws-'), 'SpawnWorkerRepo');
+    fs.mkdirSync(ws, { recursive: true });
+    const { mockAgyPath, traceFile } = createMockAgyFixture(mockDir);
+
+    const anchorId = 'conv-v3-spawn-anchor';
+    const startAnchor = await runHook('SessionStart', {
+      conversationId: anchorId,
+      workspacePaths: [ws],
+      cwd: ws,
+      modelName: 'pro',
+    }, dataDir);
+    const wsChannel = /channels=([^\s|]+)/.exec(assertStrictInjectSteps(startAnchor, 'SessionStart v3 spawn anchor'))?.[1];
+    assert.ok(wsChannel && wsChannel.startsWith('ws:spawnworkerrepo-'));
+
+    const client = new McpStdioClient(dataDir, 'ndjson', {
+      SESSION_SYNC_AGY_BIN: mockAgyPath,
+      MOCK_AGY_TRACE_FILE: traceFile,
+    });
+    try {
+      await client.initialize();
+
+      // Validation errors on app_get_cli_logs and app_stop_cli_worker
+      assert.equal((await client.callTool('app_get_cli_logs', {})).isError, true);
+      assert.equal((await client.callTool('app_stop_cli_worker', {})).isError, true);
+
+      // 1. Single worker via app_spawn_cli_worker
+      const singleSpawn = await client.callTool('app_spawn_cli_worker', {
+        alias: '单兵后端',
+        cwd: ws,
+        channel: wsChannel,
+        model: 'gemini-4-hydrogen-xhigh',
+        permissionMode: 'safe',
+        initialPrompt: '[[ECHO:SINGLE_SPAWN_OK]] 初始化接口服务',
+      });
+      assert.equal(singleSpawn.isError, false, singleSpawn.text);
+      const sSc = singleSpawn.structuredContent;
+      assert.equal(sSc.ok, true);
+      assert.equal(sSc.launchedCount, 1);
+      assert.equal(sSc.jobs.length, 1);
+      const singleJobId = sSc.jobs[0].jobId;
+      assert.match(singleJobId, /^cli-job-[0-9a-f]+$/);
+      assert.equal(sSc.jobs[0].alias, '单兵后端');
+      assert.equal(sSc.jobs[0].channel, wsChannel);
+      assert.ok(sSc.snapshot.activeCliJobs.some((j) => j.jobId === singleJobId));
+
+      const singleDone = await waitForCondition(async () => {
+        const logsByJob = await client.callTool('app_get_cli_logs', { jobId: singleJobId });
+        const events = logsByJob.structuredContent.events;
+        const resultEv = events.find((e) => e.kind === 'result');
+        if (!resultEv) return null;
+        const cid = resultEv.conversationId;
+        const snap = await client.callTool('app_get_snapshot', { channel: wsChannel });
+        const sess = snap.structuredContent.sessions.find((s) => s.conversationId === cid);
+        const reply = snap.structuredContent.messages.find(
+          (m) => m.senderId === cid && m.body.includes('MOCK_REPLY:SINGLE_SPAWN_OK:')
+        );
+        if (sess && sess.runState === 'cli_ready' && sess.cliActivePid === 0 && reply) {
+          return { cid, events, sess, reply, snap: snap.structuredContent };
+        }
+        return null;
+      }, { timeoutMs: 10000, intervalMs: 60, label: 'single app_spawn_cli_worker completion' });
+
+      assert.equal(singleDone.sess.alias, '单兵后端');
+      assert.equal(singleDone.sess.runtime, 'cli');
+      assert.equal(singleDone.sess.cliManaged, true);
+      assert.equal(singleDone.sess.cliAutoWake, true);
+      assert.equal(singleDone.sess.isCliReady, true);
+      assert.equal(singleDone.snap.activeCliJobs.some((j) => j.jobId === singleJobId), false, 'completed job must leave activeCliJobs');
+      assert.ok(singleDone.events.some((e) => e.kind === 'init'));
+      assert.ok(singleDone.events.some((e) => e.kind === 'tool_start'));
+      assert.ok(singleDone.events.some((e) => e.kind === 'tool_done'));
+      assert.ok(singleDone.events.some((e) => e.kind === 'result'));
+
+      const logsByConv = await client.callTool('app_get_cli_logs', { conversationId: singleDone.cid, limit: 20 });
+      assert.equal(logsByConv.isError, false);
+      assert.equal(logsByConv.structuredContent.session?.conversationId, singleDone.cid);
+      assert.ok(logsByConv.structuredContent.events.length >= 4);
+
+      // Verify cli_jobs table persisted status='done' and conversation_id
+      const dbCheck1 = new DatabaseSync(path.join(dataDir, 'sync.db'), { readOnly: true });
+      try {
+        const jobRow = dbCheck1.prepare('SELECT * FROM cli_jobs WHERE job_id = ?').get(singleJobId);
+        assert.equal(jobRow?.status, 'done');
+        assert.equal(jobRow?.conversation_id, singleDone.cid);
+        if (jobRow?.pid > 0) trackedCliPids.add(Number(jobRow.pid));
+      } finally {
+        dbCheck1.close();
+      }
+
+      // 2. Squad array via app_spawn_cli_worker
+      const squadSpawn = await client.callTool('app_spawn_cli_worker', {
+        workers: [
+          {
+            alias: 'Squad-Dev',
+            cwd: ws,
+            channel: wsChannel,
+            permissionMode: 'safe',
+            initialPrompt: '[[ECHO:SQUAD_DEV_OK]] 实现模块',
+          },
+          {
+            alias: 'Squad-Rev',
+            cwd: ws,
+            channel: wsChannel,
+            permissionMode: 'auto_all',
+            initialPrompt: '[[ECHO:SQUAD_REV_OK]] 独立审查',
+          },
+        ],
+      });
+      assert.equal(squadSpawn.isError, false, squadSpawn.text);
+      const qSc = squadSpawn.structuredContent;
+      assert.equal(qSc.ok, true);
+      assert.equal(qSc.launchedCount, 2);
+      assert.equal(qSc.jobs.length, 2);
+      const devJobId = qSc.jobs[0].jobId;
+      const revJobId = qSc.jobs[1].jobId;
+
+      const squadDone = await waitForCondition(async () => {
+        const devLogs = await client.callTool('app_get_cli_logs', { jobId: devJobId });
+        const revLogs = await client.callTool('app_get_cli_logs', { jobId: revJobId });
+        const devRes = devLogs.structuredContent.events.find((e) => e.kind === 'result');
+        const revRes = revLogs.structuredContent.events.find((e) => e.kind === 'result');
+        if (!devRes || !revRes) return null;
+        const snap = await client.callTool('app_get_snapshot', { channel: wsChannel });
+        const devSess = snap.structuredContent.sessions.find((s) => s.conversationId === devRes.conversationId);
+        const revSess = snap.structuredContent.sessions.find((s) => s.conversationId === revRes.conversationId);
+        const devMsg = snap.structuredContent.messages.find(
+          (m) => m.senderId === devRes.conversationId && m.body.includes('MOCK_REPLY:SQUAD_DEV_OK:')
+        );
+        const revMsg = snap.structuredContent.messages.find(
+          (m) => m.senderId === revRes.conversationId && m.body.includes('MOCK_REPLY:SQUAD_REV_OK:')
+        );
+        if (
+          devSess?.runState === 'cli_ready' && devSess.cliActivePid === 0 &&
+          revSess?.runState === 'cli_ready' && revSess.cliActivePid === 0 &&
+          devMsg && revMsg
+        ) {
+          return { devSess, revSess };
+        }
+        return null;
+      }, { timeoutMs: 12000, intervalMs: 60, label: 'squad app_spawn_cli_worker completion' });
+
+      assert.equal(squadDone.devSess.alias, 'Squad-Dev');
+      assert.equal(squadDone.revSess.alias, 'Squad-Rev');
+
+      // 3. app_stop_cli_worker stops active slow worker by conversationId AND a second slow worker by jobId
+      const slowSpawn1 = await client.callTool('app_spawn_cli_worker', {
+        alias: '慢速停止-ByConv',
+        cwd: ws,
+        channel: wsChannel,
+        initialPrompt: '[[SLOW_TURN]] 阻塞任务1',
+      });
+      assert.equal(slowSpawn1.isError, false, slowSpawn1.text);
+      const slowJob1Id = slowSpawn1.structuredContent.jobs[0].jobId;
+
+      const running1 = await waitForCondition(async () => {
+        const snap = await client.callTool('app_get_snapshot', { channel: wsChannel });
+        const sess = snap.structuredContent.sessions.find((s) => s.alias === '慢速停止-ByConv');
+        const job = snap.structuredContent.activeCliJobs.find((j) => j.jobId === slowJob1Id);
+        if (sess && sess.runState === 'running' && sess.cliActivePid > 0 && job && job.status === 'running') {
+          return { sess, job };
+        }
+        return null;
+      }, { timeoutMs: 10000, intervalMs: 50, label: 'slowSpawn1 to enter running state' });
+
+      const workerPid1 = running1.sess.cliActivePid;
+      const slowCid1 = running1.sess.conversationId;
+      trackedCliPids.add(workerPid1);
+      const mockSlow1 = readMockTrace(traceFile).find((r) => r.cmd === 'turn' && r.cid === slowCid1);
+      assert.ok(mockSlow1?.pid > 0);
+      trackedCliPids.add(mockSlow1.pid);
+      assert.equal(isPidAlive(workerPid1), true);
+      assert.equal(isPidAlive(mockSlow1.pid), true);
+
+      const stopRes1 = await client.callTool('app_stop_cli_worker', { conversationId: slowCid1 });
+      assert.equal(stopRes1.isError, false, stopRes1.text);
+      assert.equal(stopRes1.structuredContent.ok, true);
+      assert.equal(stopRes1.structuredContent.conversationId, slowCid1);
+      assert.equal(stopRes1.structuredContent.session?.cliActivePid, 0);
+      assert.equal(stopRes1.structuredContent.session?.runState, 'cli_ready');
+      assert.equal(stopRes1.structuredContent.session?.cliLastStep, '⏹ 已手动停止执行');
+
+      await waitForCondition(
+        () => !isPidAlive(workerPid1) && !isPidAlive(mockSlow1.pid),
+        { timeoutMs: 6000, intervalMs: 50, label: 'slowSpawn1 worker & mock-agy exit' }
+      );
+
+      const stopLogs1 = await client.callTool('app_get_cli_logs', { conversationId: slowCid1 });
+      assert.ok(stopLogs1.structuredContent.events.some((e) => e.kind === 'stopped' && e.summary === '⏹ 已手动停止执行'));
+
+      // Second slow worker stopped by jobId
+      const slowSpawn2 = await client.callTool('app_spawn_cli_worker', {
+        alias: '慢速停止-ByJob',
+        cwd: ws,
+        channel: wsChannel,
+        initialPrompt: '[[SLOW_TURN]] 阻塞任务2',
+      });
+      assert.equal(slowSpawn2.isError, false, slowSpawn2.text);
+      const slowJob2Id = slowSpawn2.structuredContent.jobs[0].jobId;
+
+      const running2 = await waitForCondition(async () => {
+        const snap = await client.callTool('app_get_snapshot', { channel: wsChannel });
+        const sess = snap.structuredContent.sessions.find((s) => s.alias === '慢速停止-ByJob');
+        const job = snap.structuredContent.activeCliJobs.find((j) => j.jobId === slowJob2Id);
+        if (sess && sess.runState === 'running' && sess.cliActivePid > 0 && job && job.status === 'running') {
+          return { sess, job };
+        }
+        return null;
+      }, { timeoutMs: 10000, intervalMs: 50, label: 'slowSpawn2 to enter running state' });
+
+      const workerPid2 = running2.sess.cliActivePid;
+      const slowCid2 = running2.sess.conversationId;
+      trackedCliPids.add(workerPid2);
+      const mockSlow2 = readMockTrace(traceFile).find((r) => r.cmd === 'turn' && r.cid === slowCid2);
+      assert.ok(mockSlow2?.pid > 0);
+      trackedCliPids.add(mockSlow2.pid);
+
+      const stopRes2 = await client.callTool('app_stop_cli_worker', { jobId: slowJob2Id });
+      assert.equal(stopRes2.isError, false, stopRes2.text);
+      assert.equal(stopRes2.structuredContent.ok, true);
+      assert.equal(stopRes2.structuredContent.jobId, slowJob2Id);
+      assert.equal(stopRes2.structuredContent.session?.cliActivePid, 0);
+      assert.equal(stopRes2.structuredContent.session?.runState, 'cli_ready');
+
+      await waitForCondition(
+        () => !isPidAlive(workerPid2) && !isPidAlive(mockSlow2.pid),
+        { timeoutMs: 6000, intervalMs: 50, label: 'slowSpawn2 worker & mock-agy exit' }
+      );
+
+      const dbCheckStop = new DatabaseSync(path.join(dataDir, 'sync.db'), { readOnly: true });
+      try {
+        assert.equal(dbCheckStop.prepare('SELECT status FROM cli_jobs WHERE job_id = ?').get(slowJob1Id)?.status, 'cancelled');
+        assert.equal(dbCheckStop.prepare('SELECT status FROM cli_jobs WHERE job_id = ?').get(slowJob2Id)?.status, 'cancelled');
+      } finally {
+        dbCheckStop.close();
+      }
+    } finally {
+      await trackAndVerifyNoStrayCliProcesses(dataDir, traceFile);
+      await client.close();
     }
   });
 });

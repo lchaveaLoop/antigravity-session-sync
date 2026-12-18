@@ -16,7 +16,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "^(edit_file|write_file|apply_edits|mcp_agy-fast_fast_apply_edits|call_mcp_tool|mcp_tool|(.*[_:/. -])?sync_(join|leave|publish|read|sessions|topic|lock|ack|search|task))$",
+        "matcher": "^(edit_file|write_file|apply_edits|mcp_agy-fast_fast_apply_edits|replace_file_content|multi_replace_file_content|write_to_file|sed_file|notebook_edit|call_mcp_tool|mcp_tool|(.*[_:/. -])?sync_(join|leave|publish|read|sessions|topic|lock|ack|search|task))$",
         "hooks": [
           {
             "type": "command",
@@ -28,7 +28,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "^(edit_file|write_file|apply_edits|mcp_agy-fast_fast_apply_edits)$",
+        "matcher": "^(edit_file|write_file|apply_edits|mcp_agy-fast_fast_apply_edits|replace_file_content|multi_replace_file_content|write_to_file|sed_file|notebook_edit)$",
         "hooks": [
           {
             "type": "command",

@@ -3,7 +3,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { SimpleMcpServer } from '../lib/mcp-stdio.mjs';
-import { formatMessagesBlock, openStore } from '../lib/store.mjs';
+import {
+  detectCliEnvironment,
+  discoverLocalCliConversations,
+  dispatchAutoWakeForMessage,
+  isPidAlive,
+  killProcessTree,
+  launchDetachedCliWorker,
+} from '../lib/cli-runner.mjs';
+import { deriveDefaultChannel, formatMessagesBlock, openStore } from '../lib/store.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -74,7 +82,7 @@ function jsonText(obj) {
 
 const server = new SimpleMcpServer({
   name: 'session-sync-bus',
-  version: '2.0.0',
+  version: '3.0.0',
 });
 
 server.registerTool(
@@ -197,10 +205,12 @@ server.registerTool(
         requireAck: Boolean(args.requireAck),
         workspace: resolveWorkspace(args),
       });
+      const autoWake = dispatchAutoWakeForMessage({ store, message: res });
       return {
         text: jsonText({
           ok: true,
           ...res,
+          autoWake,
         }),
       };
     });
@@ -932,6 +942,7 @@ server.registerTool(
         requireAck: Boolean(args.requireAck),
         senderAlias: args.senderAlias,
       });
+      const autoWake = dispatchAutoWakeForMessage({ store, message: published });
       const snapshot = buildFullSnapshot(store);
       const text = published.topicId
         ? `已以 "${published.senderAlias}" 身份向话题「${published.topicTitle || published.topicId}」发送消息 seq=${published.seq}。`
@@ -941,6 +952,7 @@ server.registerTool(
         structuredContent: {
           ok: true,
           published,
+          autoWake,
           snapshot,
         },
       };
@@ -1139,6 +1151,18 @@ server.registerTool(
         initialMessage: args.initialMessage,
         createdBy: 'human-ui',
       });
+      if (typeof args.initialMessage === 'string' && args.initialMessage.trim()) {
+        dispatchAutoWakeForMessage({
+          store,
+          message: {
+            channel: createdTopic.channel,
+            topicId: createdTopic.topicId,
+            senderId: 'human-ui',
+            priority: 'urgent',
+            kind: 'msg',
+          },
+        });
+      }
       const snapshot = buildFullSnapshot(store);
       return {
         text: `已在 #${createdTopic.channel} 创建话题「${createdTopic.title}」(${createdTopic.topicId})。`,
@@ -1629,13 +1653,394 @@ server.registerTool(
         memberIds: args.memberIds ?? [],
         customGoal: args.customGoal ?? '',
       });
+      const autoWake = dispatchAutoWakeForMessage({
+        store,
+        message: {
+          seq: applied.kickoffSeq,
+          channel: applied.topic.channel,
+          topicId: applied.topic.topicId,
+          senderId: 'human-ui',
+          priority: 'urgent',
+          kind: 'msg',
+        },
+      });
       const snapshot = buildFullSnapshot(store);
       return {
         text: `已启动协作剧本「${applied.topic.title}」(${applied.topic.topicId})，生成 ${applied.tasks.length} 个联动任务并发送置顶指令 #${applied.kickoffSeq}。`,
         structuredContent: {
           ok: true,
           applied,
+          autoWake,
           snapshot,
+        },
+      };
+    });
+  }
+);
+
+server.registerTool(
+  {
+    name: 'app_cli_environment',
+    description: 'Detect local agy CLI installation, available models, and discoverable local CLI sessions.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        refresh: { type: 'boolean', description: 'Bypass model cache and re-probe agy models.' },
+      },
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args = {}) => {
+    return withStore((store) => {
+      const cliEnv = detectCliEnvironment(store, { refresh: Boolean(args.refresh) });
+      return {
+        text: cliEnv.installed
+          ? `本机 agy CLI 可用 (${cliEnv.models.length} 个模型，${cliEnv.discoverableCount} 个历史 CLI 会话)。`
+          : '未检测到本机 agy CLI 可执行文件。',
+        structuredContent: {
+          ok: true,
+          cliEnv,
+        },
+      };
+    });
+  }
+);
+
+server.registerTool(
+  {
+    name: 'app_discover_cli_sessions',
+    description: 'Discover existing local agy CLI conversations from ~/.gemini/antigravity-cli/conversation_summaries.db.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: { type: 'integer', description: 'Maximum sessions to inspect (1-100, default 30).' },
+      },
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args = {}) => {
+    return withStore((store) => {
+      const localSessions = discoverLocalCliConversations(store, { limit: args.limit ?? 30 });
+      return {
+        text: `发现 ${localSessions.length} 个本机 agy CLI 历史会话。`,
+        structuredContent: {
+          ok: true,
+          localSessions,
+        },
+      };
+    });
+  }
+);
+
+server.registerTool(
+  {
+    name: 'app_spawn_cli_worker',
+    description: 'Spawn 1 to 4 managed background agy CLI workers that stream telemetry and auto-wake on incoming messages.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workers: {
+          type: 'array',
+          description: 'Optional squad array of worker specs (1-4 items).',
+          items: {
+            type: 'object',
+            properties: {
+              alias: { type: 'string' },
+              cwd: { type: 'string' },
+              channel: { type: 'string' },
+              topicId: { type: 'string' },
+              model: { type: 'string' },
+              permissionMode: { type: 'string', enum: ['safe', 'auto_all'] },
+              initialPrompt: { type: 'string' },
+            },
+            required: ['alias'],
+          },
+        },
+        alias: { type: 'string', description: 'Single worker alias/role when workers array is omitted.' },
+        cwd: { type: 'string', description: 'Workspace directory path for the CLI session.' },
+        channel: { type: 'string', description: 'Target channel ID.' },
+        topicId: { type: 'string', description: 'Optional topic ID.' },
+        model: { type: 'string', description: 'Optional CLI model label or ID.' },
+        permissionMode: { type: 'string', enum: ['safe', 'auto_all'], description: 'safe (MCP + file edits) or auto_all.' },
+        initialPrompt: { type: 'string', description: 'Optional initial task prompt.' },
+      },
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args = {}) => {
+    const rawSpecs = Array.isArray(args?.workers) && args.workers.length > 0
+      ? args.workers.slice(0, 4)
+      : [
+          {
+            alias: args.alias || 'CLI-Worker',
+            cwd: args.cwd || '',
+            channel: args.channel || '',
+            topicId: args.topicId || null,
+            model: args.model || '',
+            permissionMode: args.permissionMode || 'safe',
+            initialPrompt: args.initialPrompt || '',
+          },
+        ];
+
+    return withStore((store) => {
+      const jobs = [];
+      let launchedCount = 0;
+      for (const spec of rawSpecs) {
+        const cleanCwd = typeof spec.cwd === 'string' ? spec.cwd.trim() : '';
+        const targetChannel = (typeof spec.channel === 'string' && spec.channel.trim())
+          ? spec.channel.trim()
+          : (cleanCwd ? deriveDefaultChannel(cleanCwd, cleanCwd) : 'global');
+        const created = store.createCliJob({
+          alias: spec.alias || 'CLI-Worker',
+          cwd: cleanCwd,
+          channel: targetChannel,
+          topicId: spec.topicId || null,
+          model: spec.model || '',
+          permissionMode: spec.permissionMode === 'auto_all' ? 'auto_all' : 'safe',
+          initialPrompt: spec.initialPrompt || '',
+        });
+        const launched = launchDetachedCliWorker({
+          dataDir: store.dataDir,
+          mode: 'spawn',
+          jobId: created.jobId,
+        });
+        if (!launched.ok) {
+          const failedJob = store.updateCliJob(created.jobId, {
+            status: 'error',
+            errorText: launched.error || 'Worker spawn failed',
+          });
+          jobs.push(failedJob || created);
+        } else {
+          launchedCount += 1;
+          jobs.push(created);
+        }
+      }
+      const snapshot = buildFullSnapshot(store);
+      return {
+        text: `已启动 ${launchedCount}/${jobs.length} 个后台 agy CLI 协同终端。`,
+        structuredContent: {
+          ok: launchedCount > 0,
+          launchedCount,
+          jobs,
+          snapshot,
+        },
+      };
+    });
+  }
+);
+
+server.registerTool(
+  {
+    name: 'app_import_cli_session',
+    description: 'Bind an existing local agy CLI conversation into Session Sync with auto-wake support.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        conversationId: { type: 'string', description: 'Target agy CLI conversation ID.' },
+        alias: { type: 'string', description: 'Optional display role/alias.' },
+        workspace: { type: 'string', description: 'Optional workspace path.' },
+        channel: { type: 'string', description: 'Optional channel to join.' },
+        topicId: { type: 'string', description: 'Optional topic ID to join.' },
+        autoWake: { type: 'boolean', description: 'Enable zero-watch auto-wake (default true).' },
+        permissionMode: { type: 'string', enum: ['safe', 'auto_all'], description: 'CLI permission mode.' },
+        model: { type: 'string', description: 'Optional CLI model override.' },
+        wakePrompt: { type: 'string', description: 'Optional immediate prompt to wake this CLI session.' },
+      },
+      required: ['conversationId'],
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args = {}) => {
+    const cid = typeof args?.conversationId === 'string' ? args.conversationId.trim() : '';
+    if (!cid) {
+      return { isError: true, text: 'app_import_cli_session requires a non-empty conversationId.' };
+    }
+    return withStore((store) => {
+      const session = store.configureCliSession({
+        conversationId: cid,
+        alias: args.alias || '',
+        workspace: args.workspace || '',
+        cwd: args.workspace || '',
+        channel: args.channel || '',
+        topicId: args.topicId || null,
+        autoWake: typeof args.autoWake === 'boolean' ? args.autoWake : true,
+        permissionMode: args.permissionMode,
+        model: args.model,
+        cliManaged: true,
+        lastStep: '📥 已接入 SessionSync（待命就绪）',
+      });
+      store.appendCliEvent({
+        conversationId: cid,
+        kind: 'init',
+        summary: `📥 已接管本机 agy CLI 会话「${session.alias}」`,
+        detail: `workspace=${session.workspace || '(未指定)'}, autoWake=${session.cliAutoWake}`,
+      });
+      let autoWakeRes = null;
+      if (typeof args.wakePrompt === 'string' && args.wakePrompt.trim()) {
+        const wakeChannel = (typeof args.channel === 'string' && args.channel.trim())
+          ? args.channel.trim()
+          : (args.topicId ? undefined : (session.defaultChannel || 'global'));
+        const msg = store.publishHumanMessage({
+          channel: wakeChannel,
+          topicId: args.topicId || null,
+          body: args.wakePrompt.trim(),
+          to: cid,
+          priority: 'urgent',
+          kind: 'msg',
+        });
+        autoWakeRes = dispatchAutoWakeForMessage({ store, message: msg });
+      }
+      const snapshot = buildFullSnapshot(store);
+      return {
+        text: `已接管 CLI 会话「${session.alias}」(${cid.slice(0, 6)})。`,
+        structuredContent: {
+          ok: true,
+          session,
+          autoWake: autoWakeRes,
+          snapshot,
+        },
+      };
+    });
+  }
+);
+
+server.registerTool(
+  {
+    name: 'app_configure_cli_session',
+    description: 'Configure autoWake, permissionMode, model, or alias for a CLI session from the UI.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        conversationId: { type: 'string', description: 'Target CLI conversationId.' },
+        autoWake: { type: 'boolean', description: 'Enable/disable auto-wake.' },
+        permissionMode: { type: 'string', enum: ['safe', 'auto_all'], description: 'CLI permission mode.' },
+        model: { type: 'string', description: 'Optional CLI model override (empty string resets to default).' },
+        alias: { type: 'string', description: 'Optional alias update.' },
+      },
+      required: ['conversationId'],
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args = {}) => {
+    const cid = typeof args?.conversationId === 'string' ? args.conversationId.trim() : '';
+    if (!cid) {
+      return { isError: true, text: 'app_configure_cli_session requires a non-empty conversationId.' };
+    }
+    return withStore((store) => {
+      const existing = store.getSession(cid);
+      if (!existing) {
+        return { isError: true, text: `Session not found: ${cid}` };
+      }
+      const session = store.configureCliSession({
+        conversationId: cid,
+        alias: args.alias || '',
+        autoWake: typeof args.autoWake === 'boolean' ? args.autoWake : undefined,
+        permissionMode: args.permissionMode,
+        model: args.model,
+      });
+      const snapshot = buildFullSnapshot(store);
+      return {
+        text: `已更新 CLI 会话「${session.alias}」配置。`,
+        structuredContent: {
+          ok: true,
+          session,
+          snapshot,
+        },
+      };
+    });
+  }
+);
+
+server.registerTool(
+  {
+    name: 'app_stop_cli_worker',
+    description: 'Stop a running background CLI worker or cancel a spawning CLI job.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        conversationId: { type: 'string', description: 'Target CLI session conversationId.' },
+        jobId: { type: 'string', description: 'Optional spawning jobId to cancel.' },
+      },
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args = {}) => {
+    const cid = typeof args?.conversationId === 'string' ? args.conversationId.trim() : '';
+    const jobId = typeof args?.jobId === 'string' ? args.jobId.trim() : '';
+    if (!cid && !jobId) {
+      return { isError: true, text: 'app_stop_cli_worker requires conversationId or jobId.' };
+    }
+    return withStore((store) => {
+      const res = store.requestStopCliWorker({
+        conversationId: cid || null,
+        jobId: jobId || null,
+      });
+      const killedLivePid = res.pid > 0 && isPidAlive(res.pid);
+      if (killedLivePid) {
+        killProcessTree(res.pid);
+      }
+      if (res.session && (!res.pid || !isPidAlive(res.pid))) {
+        store.releaseCliWorkerLease({
+          conversationId: res.session.conversationId,
+          runState: 'idle',
+          lastStep: '⏹ 已手动停止执行',
+        });
+        if (killedLivePid) {
+          store.appendCliEvent({
+            conversationId: res.session.conversationId,
+            jobId: res.jobId || '',
+            kind: 'stopped',
+            summary: '⏹ 已手动停止执行',
+          });
+        }
+        res.session = store.getSession(res.session.conversationId);
+      }
+      const snapshot = buildFullSnapshot(store);
+      return {
+        text: `已发送停止信号${cid ? ` (${cid.slice(0, 6)})` : ` (${jobId})`}。`,
+        structuredContent: {
+          ok: true,
+          ...res,
+          snapshot,
+        },
+      };
+    });
+  }
+);
+
+server.registerTool(
+  {
+    name: 'app_get_cli_logs',
+    description: 'Read live stream-json execution events (tool calls, errors, completions) for a CLI worker.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        conversationId: { type: 'string', description: 'Target CLI conversationId.' },
+        jobId: { type: 'string', description: 'Optional CLI jobId filter.' },
+        limit: { type: 'integer', description: 'Max log events to return (1-200, default 80).' },
+      },
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args = {}) => {
+    const cid = typeof args?.conversationId === 'string' ? args.conversationId.trim() : '';
+    const jobId = typeof args?.jobId === 'string' ? args.jobId.trim() : '';
+    if (!cid && !jobId) {
+      return { isError: true, text: 'app_get_cli_logs requires conversationId or jobId.' };
+    }
+    return withStore((store) => {
+      const events = store.listCliEvents({
+        conversationId: cid,
+        jobId: jobId || null,
+        limit: args.limit ?? 80,
+      });
+      const session = cid ? store.getSession(cid) : null;
+      return {
+        text: `已加载 ${events.length} 条 CLI 运行事件。`,
+        structuredContent: {
+          ok: true,
+          events,
+          session,
         },
       };
     });

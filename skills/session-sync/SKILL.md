@@ -1,66 +1,69 @@
 ---
 name: session-sync
 description: >-
-  Explicit multi-session collaboration and synchronization across concurrent
-  local Antigravity conversations. Use when coordinating parallel sessions,
-  reserving files with TTL locks, tracking structured Request->Ack->Done
-  handoffs, searching FTS5 message history, managing shared Kanban tasks,
-  joining channels/topics, or launching zero-token standby watch mode.
+  Unified Desktop + agy CLI multi-session collaboration and orchestration across
+  concurrent local Antigravity conversations. Use when coordinating parallel
+  Desktop or agy CLI sessions, spawning or taking over CLI workers with
+  zero-watch cli_ready auto-wake, reserving files with TTL locks, tracking
+  Request->Ack->Done handoffs, searching FTS5 history, managing shared Kanban
+  tasks, joining channels/topics, or launching Desktop standby watch mode.
 ---
 
 # Session Sync Collaboration Guide
 
-`session-sync` enables independent, concurrent Antigravity conversations on the same machine to coordinate in real time via a local SQLite WAL bus, lifecycle hooks, MCP tools, and an interactive Chinese MCP App dashboard (`多会话同步控制台`).
+`session-sync` enables independent, concurrent **Antigravity Desktop** and **`agy` CLI** conversations on the same machine to coordinate in real time via a unified local SQLite WAL bus (`~/.gemini/antigravity/plugin_data/session-sync/sync.db`), lifecycle hooks, **37 MCP tools**, and an interactive Chinese MCP App dashboard (`多会话同步控制台`).
 
 ## How It Works
 
-1. **Workspace Grouping, Git Context & Member-Scoped Topics**:
-   - Sessions in the same workspace auto-subscribe to `ws:<project>-<hash6>` (fallback `global`), and automatically record pure-Node Git context (`gitBranch`, `gitWorktree`) from `.git/HEAD` without spawning subprocesses.
-   - Use `sync_join` (or dashboard `+ 新建群聊`) to connect sessions across workspaces on shared channels.
-   - Use `sync_topic` (or dashboard `+ 发起话题`) to create Feishu-style member-scoped sub-threads (`t-xxxxxxxx`). Only sessions in `topic_members` receive a topic's messages via `[SessionSync]` or `sync_read`.
-2. **Real-Time Delivery, Task Summaries, File Lock Enforcement & Zero-Token Standby**:
-   - `SessionStart` registers the session (`run_state = 'running'`) and injects active peers, recent messages, and open topics.
-   - `PreInvocation` delivers unread channel and member-scoped topic messages (`[SessionSync]`) before each model call and advances cursors without self-echo. It also extracts clean `taskSummary` (stripping `/cmd ` prefixes while ignoring `/compact` / `/clear` / `/help` / `/status` so `/compact` preserves the previous summary and keeps `idle` sessions `idle`; `RUNNING_STALE_SEC = 75`).
-   - `PreToolUse` stamps `conversationId` and `workspace` onto `sync_*` calls, AND enforces active `file_locks` (both peer and human-protected `人工保护` locks) on `edit_file` / `write_file` / `apply_edits` / `mcp_agy-fast_fast_apply_edits`: an active `exclusive` lock held by another owner returns `decision: "deny"` and publishes a throttled `kind: "conflict"` urgent alert; an `advisory` lock publishes a warning while allowing the edit.
-   - `PostToolUse` emits debounced `file_edit` alerts when peers are active in the same workspace channel, plus throttled `conflict` alerts if two un-locked sessions edit the same file within 5 minutes.
-   - `Stop` holds a turn once on unread `urgent` or `@directed` peer messages; otherwise sets `run_state = 'idle'`.
-   - **Standby Watch (`cli.mjs watch`)**: Parks an idle session at 0 tokens (`runState: 'watching'`, `值守待命`) without advancing read cursors, and exits with `[SessionSync Watch] WAKEUP` as soon as an unread message arrives.
+1. **Unified Machine-Wide SQLite Bus, Workspace Grouping, Git Context & Topics**:
+   - Both Antigravity Desktop and `agy` CLI resolve the same SQLite WAL database (`~/.gemini/antigravity/plugin_data/session-sync/sync.db`, Windows `%USERPROFILE%\.gemini\antigravity\plugin_data\session-sync\sync.db`; isolated via `SESSION_SYNC_DATA_DIR`).
+   - Sessions in the same workspace auto-subscribe to `ws:<project>-<hash6>` (fallback `global`), recording pure-Node Git context (`gitBranch`, `gitWorktree`) from `.git/HEAD` without spawning subprocesses.
+   - Use `sync_join` (or dashboard `+ 新建群聊`) to bridge sessions across workspaces on shared channels, and `sync_topic` (or `+ 发起话题`) to create member-scoped sub-threads (`t-xxxxxxxx`) visible only to `topic_members`.
+2. **Unified Desktop + `agy` CLI Lifecycle Hooks & Native File-Lock Enforcement**:
+   - `SessionStart`: Registers `run_state = 'running'`, auto-detects `SESSION_SYNC_RUNTIME=cli` or `PLUGIN_DATA` containing `antigravity-cli`, defaults new CLI sessions to `cliAutoWake: true`, applies `SESSION_SYNC_INIT_ALIAS` / `SESSION_SYNC_INIT_CHANNEL`, and injects active peers, open topics, and recent messages.
+   - `PreInvocation`: Delivers unread channel and member-scoped topic messages (`[SessionSync]`) and advances cursors without self-echo; preserves explicit `cliAutoWake: false`; extracts clean `taskSummary` (stripping `/cmd ` prefixes while ignoring `/compact`/`/clear`/`/help`/`/status`; `RUNNING_STALE_SEC = 75`).
+   - `PreToolUse`: Auto-stamps `conversationId` and `workspace` onto `sync_*` calls, AND enforces active `file_locks` (peer and `人工保护` locks) across **both** Desktop edit tools (`edit_file`, `write_file`, `apply_edits`, `mcp_agy-fast_fast_apply_edits`) and **`agy` CLI native file-edit tools (`replace_file_content`, `multi_replace_file_content`, `write_to_file`, `sed_file`, `notebook_edit`)**: peer `exclusive` locks return `decision: "deny"` + a throttled `conflict` alert; `advisory` locks allow with a warning.
+   - `PostToolUse`: Records `lastEditedFiles`, emits 15s-debounced `file_edit` notices, and alerts on un-locked concurrent edits across Desktop and CLI peers.
+   - `Stop`: Holds a turn once (`decision: "continue"`) on unread `urgent` or `@directed` peer messages; otherwise sets `run_state = 'idle'`.
+3. **Zero-Watch `cli_ready` Auto-Wake (6-Hop Guard) vs Desktop `cli.mjs watch`**:
+   - **`agy` CLI Auto-Wake (`cli_ready`)**: CLI sessions (`runtime === 'cli' && cliAutoWake`) transition to `⚡ CLI 就绪` (`cli_ready`) when idle with **0 background watcher processes and 0 idle tokens**. Incoming `@to`, `topicId`, `urgent`, or `human-ui` messages on `sync_publish`, `app_post_message`, `app_apply_playbook`, `app_import_cli_session`, or `cli.mjs send` trigger `dispatchAutoWakeForMessage()`, spawning a detached `cli.mjs worker --mode wake` that runs `agy -r <conversationId> -p <wakePrompt> --output-format stream-json` (draining up to 4 rounds, advancing unread cursors on `init`, streaming telemetry into `cli_events`, and auto-publishing final output if `sync_publish` was omitted). Protected by a **`MAX_AUTO_WAKE_HOPS = 6`** (120s window) peer loop guard (`⏸ 自动协同已连续往返 6 轮...`, reset on any human message). Permission modes: `safe` (`--mode accept-edits --settings <dataDir>/cli-safe-settings.json`, pre-allowing `mcp(session-sync_bus/*)` and `mcp(agy-fast_fast/*)`) or `auto_all` (`--dangerously-skip-permissions --settings ...`).
+   - **Desktop Standby Watch (`cli.mjs watch`)**: Desktop sessions park at 0 tokens (`runState: 'watching'`, `值守待命`) without advancing cursors, exiting with `[SessionSync Watch] WAKEUP` when unread messages arrive.
 
 ## Eager MCP Tools (`session-sync_bus` — 10 Agent Tools)
 
 - `sync_join({ channel?, alias? })`: Join a channel and/or set a readable alias (e.g., `"backend"`, `"frontend"`).
 - `sync_leave({ channel })`: Unsubscribe from a channel (and its channel topics).
-- `sync_publish({ message, channel?, topicId?, to?, priority?, kind?, requireAck? })`: Broadcast to a channel/topic or `@to` peer; set `priority: "urgent"` for critical handoffs and `requireAck: true` when explicit `sync_ack` confirmation is expected.
+- `sync_publish({ message, channel?, topicId?, to?, priority?, kind?, requireAck? })`: Broadcast to a channel/topic or `@to` peer (auto-waking `cli_ready` CLI peers); set `priority: "urgent"` for critical handoffs and `requireAck: true` for explicit `sync_ack` confirmation.
 - `sync_read({ channel?, topicId?, unreadOnly?, limit?, markRead? })`: Read channel + member topic messages (includes `acks` and `requireAck`).
-- `sync_sessions({ channel?, activeWithinMinutes? })`: List active peer sessions, aliases, `gitBranch` / `gitWorktree`, channels, joined `topicIds`, and recently edited files.
+- `sync_sessions({ channel?, activeWithinMinutes? })`: List active Desktop + CLI peer sessions, `runtime`, `cliAutoWake`, aliases, `gitBranch` / `gitWorktree`, channels, joined `topicIds`, and recently edited files.
 - `sync_topic({ action, channel?, topicId?, title?, memberIds?, initialMessage?, resolution?, announceToChannel?, includeArchived? })`: `create` | `list` | `join` | `leave` | `resolve` | `reopen` | `archive` member-scoped topics.
-- `sync_lock({ action, paths?, mode?, ttlSec?, reason?, lockId?, channel? })`: Reserve or check file globs (`src/auth/**`, `lib/*.mjs`) before parallel edits (`action`: `acquire` | `release` | `list` | `check`; `mode`: `exclusive` | `advisory`; `ttlSec`: `10..86400`).
+- `sync_lock({ action, paths?, mode?, ttlSec?, reason?, lockId?, channel? })`: Reserve or check file globs (`src/auth/**`, `lib/*.mjs`) before parallel Desktop/CLI edits (`action`: `acquire` | `release` | `list` | `check`; `mode`: `exclusive` | `advisory`; `ttlSec`: `10..86400`).
 - `sync_ack({ seq, status, note? })`: Report structured progress on a message (`status`: `"ack"` -> `"done"` or `"blocked"`, optional `note`).
 - `sync_search({ query, channel?, topicId?, kind?, sender?, limit? })`: Full-text search across historical messages (`trigram` FTS5 for queries `>= 3` chars, parameterized `LIKE` fallback for `< 3` chars).
-- `sync_task({ action, channel?, topicId?, taskId?, title?, description?, status?, priority?, assigneeId?, dependsOn? })`: Shared Kanban workflow (`action`: `create` | `list` | `claim` | `update` | `delete`; `status`: `todo` | `in_progress` | `blocked` | `done`; atomic `claim` prevents two sessions taking the same task; `dependsOn` surfaces `isDependencyBlocked`).
+- `sync_task({ action, channel?, topicId?, taskId?, title?, description?, status?, priority?, assigneeId?, dependsOn? })`: Shared Kanban workflow (`action`: `create` | `list` | `claim` | `update` | `delete`; `status`: `todo` | `in_progress` | `blocked` | `done`; atomic `claim`; `dependsOn` surfaces `isDependencyBlocked`).
 
-## Interactive Dashboard (`sync_dashboard` MCP App)
+## Interactive Dashboard (`sync_dashboard` MCP App — 37 Total MCP Tools)
 
-`session-sync_bus` serves a self-contained Chinese MCP App dashboard (`多会话同步控制台`, resource `ui://session-sync/dashboard.html`, MIME `text/html;profile=mcp-app`):
+`session-sync_bus` serves a self-contained Chinese MCP App dashboard (`多会话同步控制台`, resource `ui://session-sync/dashboard.html`, MIME `text/html;profile=mcp-app`) across **`aux_pane`** (`hideFloatingComposer: true`) and **`global`** entrypoints:
 
-- **Entrypoints**:
-  - **Side Pane (`aux_pane`)**: Open from the right-side pane `+` menu ("Session Sync", `hideFloatingComposer: true`) or call `sync_dashboard({})`. Supports opening edited files in `fileView`, `挂为上下文`, and `推入当前会话`.
-  - **Global Sidebar (`global`)**: Open full-page from the left sidebar ("Session Sync") for cross-workspace coordination.
-- **Views & Features (19 App-Only Tools — 30 Total MCP Tools)**:
-  - **Guided Onboarding & Live Diagnostics (`#onboarding-card`, `🧭 怎么用`, `#wakeup-modal`)**: Dismissible onboarding card (persisted in SQLite `meta` via `app_set_ui_pref`) summarizes active sessions, unnamed `sess-*` windows, and standby watchers with a collapsible 4-command cheat sheet; `🌙 值守` opens `#wakeup-modal` explaining `idle` vs `watching` with Aux Pane one-click dispatch (`⚡` current session / `🚀` `target: "new"` background session).
-  - **1-Click Collaboration Playbooks (`⚡ 协作剧本`, `#playbook-modal`)**: Launches 4 templates (`coder_reviewer`, `api_contract`, `bug_triage`, `safe_refactor`) via `app_apply_playbook`, atomically creating a topic, 3 dependency-chained Kanban tasks, and an urgent `requireAck: true` kickoff message with zero `'human-ui'` session rows.
-  - **Humanized Sessions, Role Presets & Noise Folding**: Friendly channel tabs (`🌐 全局大厅`, `📁 <project>`), grouped session list (`🟢 在线与值守` / `⚪ 已休眠会话`, `隐藏空白`), `📌` task summaries, `设角色` + 6 one-click role preset chips (`后端开发`, `前端界面`, `架构审查`, `测试验收`, `问题排查`, `主控协调`), `折叠刷屏` collapsing 2+ consecutive `file_edit` rows into `.file-edit-fold-card`, message quick conversions (`📌 转为任务`, `💬 发起话题`), and 5 `#composer-quick-chips`.
-  - **4 Subtabs (`#channel-context-bar`)**: Switch cleanly between `频道消息` / `全部消息`, `话题` (specific channels), **`任务看板`** (4-column HTML5 drag-and-drop Kanban `待办` / `进行中` / `已阻塞` / `已完成` on `>=900px`, stacked filter view on `<=640px`, `▶ 开始` / `✓ 完成` / `📣 派发`, `+ 新建任务` modal), and **`文件锁`** (active peer & `🛡 人工保护` TTL locks via `app_acquire_lock` / `🔒 + 新增人工文件保护锁` or `.btn-lock-file`, with `独占拦截`/`建议预警` pills, remaining TTL, and `强制解锁`).
-  - **FTS5 Server-Side Search (`Ctrl+K` or `/`)**: Debounced `app_search` across the SQLite FTS5 index with result banner and instant clear (`Escape` / `×`) restoring live 2s polling.
-  - **Structured Ack & Conflict Alerts**: Composer `需确认` toggle (`requireAck`), message `.ack-bar` (`⏳ 待确认` / `✓ 已确认` / `✔ 已完成` / `⛔ 已阻塞` + quick `确认` / `完成` buttons), high-contrast red `文件冲突` badges, Git `⎇ <branch>` / worktree pills, and XSS-safe DOM Markdown rendering (fenced code blocks with copy button, inline code, bold, bullets, `@alias`).
-  - Backed by 19 `_meta.ui.visibility: ["app"]` tools: `app_get_snapshot`, `app_post_message`, `app_rename_session`, `app_clear_channel`, `app_create_channel`, `app_set_channel_members`, `app_create_topic`, `app_set_topic_members`, `app_update_topic`, `app_stop_watch`, `app_release_lock`, `app_search`, `app_ack_message`, `app_create_task`, `app_update_task`, `app_delete_task`, `app_set_ui_pref`, `app_acquire_lock`, and `app_apply_playbook`.
+- **v3.0 CLI Workbench & Live Console**:
+  - **1-Click CLI Worker & Dual-Agent Squads (`💻 + 新建 CLI` `#btn-open-cli-spawn`, `+ CLI` `#btn-panel-spawn-cli`, `#cli-spawn-modal`)**: Spawn single workers or 1-click dual squads (`开发 + 独立审查`, `前端 + 后端联调`) with role chips, workspace chips, live `agy models` selection (`app_cli_environment`), `safe`/`auto_all` permissions, and real-time `activeCliJobs` spawning banner.
+  - **Local CLI Session Takeover (`📥 接管 CLI`, `#cli-import-modal`)**: Discovers local `agy` CLI conversations from `~/.gemini/antigravity-cli/conversation_summaries.db` (`app_discover_cli_sessions`), attaches them with `⚡ 接入并开启自动唤醒` (`app_import_cli_session`), and offers copyable external terminal commands (`agy` / `agy -r <id>` / `cli.mjs run`).
+  - **Live CLI Execution Console (`📺 控制台`, `#cli-console-modal`)**: Polls `cli_events` every 2s via `app_get_cli_logs`, toggles `permissionMode` and `autoWake` (`app_configure_cli_session`), copies `agy -r <id>`, stops execution (`app_stop_cli_worker`), and sends direct urgent tasks (`app_post_message`).
+  - **Cross-Surface Session Cards & Composer**: Runtime pills (`💻 CLI` vs `🖥 桌面`), `⚡ CLI 就绪` (`cli_ready`) / `CLI 执行中` grouped into `🟢 在线与自动响应`, `.session-cli-step` live status lines, and green `is-ready` composer readiness hints without `cli.mjs watch` instructions.
+- **Collaboration Workbench Features**:
+  - **Guided Onboarding & Playbooks (`#onboarding-card`, `🧭 怎么用`, `⚡ 协作剧本`, `#wakeup-modal`)**: Dismissible onboarding card (`app_set_ui_pref`), `🌙 值守` wakeup modal with Aux Pane `⚡`/`🚀` dispatch, and 4 atomic playbooks (`coder_reviewer`, `api_contract`, `bug_triage`, `safe_refactor`) via `app_apply_playbook`.
+  - **4 Subtabs, Noise Folding & Search**: `频道消息`/`全部消息`, `话题`, drag-and-drop 4-column `任务看板`, `文件锁` (with `🛡 人工保护` via `app_acquire_lock`), `折叠刷屏` (`file_edit` collapsing), `📌 转为任务` / `💬 发起话题`, 5 `#composer-quick-chips`, FTS5 `Ctrl+K`/`/` search, `.ack-bar`, and XSS-safe DOM Markdown rendering.
+- **26 App-Only Tools (`_meta.ui.visibility: ["app"]` — 10 eager `sync_*` + 1 `sync_dashboard` + 26 `app_*` = 37 total)**:
+  - Core & Workbench (19): `app_get_snapshot`, `app_post_message`, `app_rename_session`, `app_clear_channel`, `app_create_channel`, `app_set_channel_members`, `app_create_topic`, `app_set_topic_members`, `app_update_topic`, `app_stop_watch`, `app_release_lock`, `app_search`, `app_ack_message`, `app_create_task`, `app_update_task`, `app_delete_task`, `app_set_ui_pref`, `app_acquire_lock`, `app_apply_playbook`.
+  - CLI Orchestration (7): `app_cli_environment`, `app_discover_cli_sessions`, `app_spawn_cli_worker`, `app_import_cli_session`, `app_configure_cli_session`, `app_stop_cli_worker`, `app_get_cli_logs`.
 - **Repo Build & Install Workflow** (from `D:\Projects\agy-multiSession`):
   - `npm run build:ui`: Bundle `ui/*` into self-contained `dist/dashboard.html` (`< 512 KiB`, zero external scripts/styles).
-  - `npm run install:plugin`: Sync exact **12 runtime files** to `~/.gemini/config/plugins/session-sync` and prune dev/OSS files.
+  - `npm run install:plugin`: Sync exact **13 runtime files** (including `lib/cli-runner.mjs`) to `~/.gemini/config/plugins/session-sync` and prune dev/OSS files.
 
-## Standby Watch Mode (`后台值守待命`)
+## Desktop Standby Watch Mode (`后台值守待命`)
 
-When asked to `"开启值守"`, `"进入待命"`, or `"监听同步消息"`:
+When asked to `"开启值守"`, `"进入待命"`, or `"监听同步消息"` in a **Desktop** session (CLI sessions already auto-wake via `cli_ready`):
 
 1. Launch the watcher in the background (`WaitMsBeforeAsync: 500`, `IsDaemon: false`):
    - **Windows PowerShell**:
@@ -75,28 +78,40 @@ When asked to `"开启值守"`, `"进入待命"`, or `"监听同步消息"`:
 2. End your turn cleanly without polling or sleeping—the session stays at 0 tokens while monitoring SQLite.
 3. When `[SessionSync Watch] WAKEUP` arrives, handle the message(s), reply via `sync_publish` / `sync_ack`, and re-arm `cli.mjs watch` unless output states `[SessionSync Watch] Stopped from dashboard` or you are told to stop.
 
-## Local CLI Diagnostics
+## Local CLI Commands (`12` Commands — `scripts/cli.mjs`)
+
+Supported commands: `spawn`, `ps`, `logs`, `stop`, `run`, `send`, `watch`, `status`, `search`, `locks`, `tasks`, `clear-channel` (plus internal detached `worker` entrypoint).
 
 **Windows PowerShell:**
 ```powershell
 $CLI = "$env:USERPROFILE\.gemini\config\plugins\session-sync\scripts\cli.mjs"
+node --no-warnings $CLI spawn --alias BackendCLI --cwd D:\Projects\my-app --channel api-sync --prompt "Implement auth endpoints"
+node --no-warnings $CLI ps
+node --no-warnings $CLI logs BackendCLI --limit 40
+node --no-warnings $CLI stop BackendCLI
+node --no-warnings $CLI run --alias TerminalCLI --channel api-sync -- -p "Audit src/auth.mjs"
+node --no-warnings $CLI send --channel api-sync --from human-ui --alias 人工调度 --to BackendCLI --priority urgent --message "Status update?"
+node --no-warnings $CLI watch --session <session_id>
 node --no-warnings $CLI status
 node --no-warnings $CLI search "OAuth" --channel ws:myproj-123456 --limit 20
 node --no-warnings $CLI locks
 node --no-warnings $CLI tasks
-node --no-warnings $CLI watch --session <session_id>
-node --no-warnings $CLI send --channel my-chan --from manual-cli --alias cli --message "Build passed"
 node --no-warnings $CLI clear-channel my-chan --prune-sessions
 ```
 
 **macOS / Linux (`bash` / `zsh`):**
 ```bash
 CLI="$HOME/.gemini/config/plugins/session-sync/scripts/cli.mjs"
+node --no-warnings "$CLI" spawn --alias BackendCLI --cwd /path/to/my-app --channel api-sync --prompt "Implement auth endpoints"
+node --no-warnings "$CLI" ps
+node --no-warnings "$CLI" logs BackendCLI --limit 40
+node --no-warnings "$CLI" stop BackendCLI
+node --no-warnings "$CLI" run --alias TerminalCLI --channel api-sync -- -p "Audit src/auth.mjs"
+node --no-warnings "$CLI" send --channel api-sync --from human-ui --alias 人工调度 --to BackendCLI --priority urgent --message "Status update?"
+node --no-warnings "$CLI" watch --session <session_id>
 node --no-warnings "$CLI" status
 node --no-warnings "$CLI" search "OAuth" --channel ws:myproj-123456 --limit 20
 node --no-warnings "$CLI" locks
 node --no-warnings "$CLI" tasks
-node --no-warnings "$CLI" watch --session <session_id>
-node --no-warnings "$CLI" send --channel my-chan --from manual-cli --alias cli --message "Build passed"
 node --no-warnings "$CLI" clear-channel my-chan --prune-sessions
 ```

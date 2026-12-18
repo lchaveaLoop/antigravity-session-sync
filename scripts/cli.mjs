@@ -1,12 +1,33 @@
 #!/usr/bin/env node
 import crypto from 'node:crypto';
-import { formatMessagesBlock, openStore } from '../lib/store.mjs';
+import path from 'node:path';
+import {
+  dispatchAutoWakeForMessage,
+  isPidAlive,
+  killProcessTree,
+  launchDetachedCliWorker,
+  resolveAgyBinary,
+  resolveSessionIdentifier,
+  runCliWorker,
+  spawnAgyChild,
+} from '../lib/cli-runner.mjs';
+import { deriveDefaultChannel, formatMessagesBlock, openStore } from '../lib/store.mjs';
 
 function parseFlags(argv) {
   const flags = {};
   const positional = [];
+  const passthrough = [];
+  let seenDashDash = false;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
+    if (seenDashDash) {
+      passthrough.push(arg);
+      continue;
+    }
+    if (arg === '--') {
+      seenDashDash = true;
+      continue;
+    }
     if (arg.startsWith('--')) {
       const eqIdx = arg.indexOf('=');
       if (eqIdx !== -1) {
@@ -25,7 +46,7 @@ function parseFlags(argv) {
       positional.push(arg);
     }
   }
-  return { flags, positional };
+  return { flags, positional, passthrough };
 }
 
 function runWatch(flags, store) {
@@ -168,13 +189,25 @@ function runWatch(flags, store) {
   }
 }
 
-function main() {
+async function main() {
   const [cmd, ...rest] = process.argv.slice(2);
-  const { flags, positional } = parseFlags(rest);
+  const { flags, positional, passthrough } = parseFlags(rest);
   const store = openStore(typeof flags['data-dir'] === 'string' ? flags['data-dir'] : undefined);
 
   if (cmd === 'watch') {
     runWatch(flags, store);
+    return;
+  }
+
+  if (cmd === 'worker') {
+    try {
+      await runCliWorker(flags, store);
+    } catch (err) {
+      console.error(`[SessionSync Worker] ${err instanceof Error ? err.message : String(err)}`);
+      process.exitCode = 1;
+    } finally {
+      store.close();
+    }
     return;
   }
 
@@ -184,12 +217,180 @@ function main() {
       return;
     }
 
+    if (cmd === 'ps') {
+      const snap = store.getStatusSnapshot();
+      const rows = (snap.sessions || []).map((s) => ({
+        conversationId: s.conversationId,
+        shortId: s.conversationId.slice(0, 6),
+        alias: s.alias,
+        runtime: s.runtime || 'desktop',
+        runState: s.runState,
+        cliManaged: Boolean(s.cliManaged),
+        cliAutoWake: Boolean(s.cliAutoWake),
+        cliPermissionMode: s.cliPermissionMode || 'safe',
+        activePid: s.cliActivePid || s.watchPid || 0,
+        lastStep: s.cliLastStep || '',
+        workspace: s.workspace,
+        channels: s.channels,
+      }));
+      console.log(JSON.stringify({ dbPath: snap.dbPath, activeCliJobs: snap.activeCliJobs || [], sessions: rows }, null, 2));
+      return;
+    }
+
+    if (cmd === 'spawn') {
+      const alias = (typeof flags.alias === 'string' && flags.alias.trim())
+        ? flags.alias.trim()
+        : (positional[0] || '');
+      if (!alias) {
+        console.error('Usage: cli.mjs spawn --alias <name> [--cwd <dir>] [--channel <ch>] [--topic <topicId>] [--model <m>] [--auto-all] [--prompt <text>]');
+        process.exitCode = 1;
+        return;
+      }
+      const cwd = typeof flags.cwd === 'string' && flags.cwd.trim() ? path.resolve(flags.cwd.trim()) : process.cwd();
+      const channel = (typeof flags.channel === 'string' && flags.channel.trim())
+        ? flags.channel.trim()
+        : deriveDefaultChannel(cwd, cwd);
+      const job = store.createCliJob({
+        alias,
+        cwd,
+        channel,
+        topicId: typeof flags.topic === 'string' ? flags.topic : null,
+        model: typeof flags.model === 'string' ? flags.model : '',
+        permissionMode: flags['auto-all'] ? 'auto_all' : 'safe',
+        initialPrompt: typeof flags.prompt === 'string' ? flags.prompt : '',
+      });
+      const launched = launchDetachedCliWorker({
+        dataDir: store.dataDir,
+        mode: 'spawn',
+        jobId: job.jobId,
+      });
+      if (!launched.ok) {
+        store.updateCliJob(job.jobId, { status: 'error', errorText: launched.error || 'Spawn failed' });
+        console.error(JSON.stringify({ ok: false, error: launched.error, job }));
+        process.exitCode = 1;
+        return;
+      }
+      const updatedJob = store.updateCliJob(job.jobId, { pid: launched.pid }) || job;
+      console.log(JSON.stringify({ ok: true, workerPid: launched.pid, job: updatedJob }, null, 2));
+      return;
+    }
+
+    if (cmd === 'logs') {
+      const target = positional[0] || (typeof flags.session === 'string' ? flags.session : '');
+      const jobId = typeof flags.job === 'string' ? flags.job.trim() : '';
+      let convId = '';
+      if (target) {
+        const resolved = resolveSessionIdentifier(store, target);
+        convId = resolved ? resolved.conversationId : target;
+      }
+      if (!convId && !jobId) {
+        console.error('Usage: cli.mjs logs <alias|conversationId> [--limit 40] [--job <jobId>]');
+        process.exitCode = 1;
+        return;
+      }
+      const limit = flags.limit !== undefined ? Number(flags.limit) : 40;
+      const events = store.listCliEvents({ conversationId: convId, jobId: jobId || null, limit });
+      console.log(JSON.stringify({ conversationId: convId, jobId: jobId || null, events }, null, 2));
+      return;
+    }
+
+    if (cmd === 'stop') {
+      const target = positional[0] || (typeof flags.session === 'string' ? flags.session : '');
+      const jobId = typeof flags.job === 'string' ? flags.job.trim() : '';
+      const resolved = target ? resolveSessionIdentifier(store, target) : null;
+      const convId = resolved ? resolved.conversationId : target;
+      if (!convId && !jobId) {
+        console.error('Usage: cli.mjs stop <alias|conversationId> [--job <jobId>]');
+        process.exitCode = 1;
+        return;
+      }
+      let watchStopped = false;
+      if (resolved && resolved.runState === 'watching') {
+        store.requestStopWatch({ conversationId: resolved.conversationId });
+        watchStopped = true;
+      }
+      const res = store.requestStopCliWorker({
+        conversationId: convId || null,
+        jobId: jobId || null,
+      });
+      if (res.pid > 0 && isPidAlive(res.pid)) {
+        killProcessTree(res.pid);
+      }
+      console.log(JSON.stringify({ ok: true, watchStopped, ...res }, null, 2));
+      return;
+    }
+
+    if (cmd === 'run') {
+      const agyBin = resolveAgyBinary();
+      if (!agyBin) {
+        console.error('Error: agy binary not found on PATH.');
+        process.exitCode = 1;
+        return;
+      }
+      const initAlias = typeof flags.alias === 'string' ? flags.alias.trim() : '';
+      const initChannel = typeof flags.channel === 'string' ? flags.channel.trim() : '';
+      const agyArgs = [...passthrough, ...positional];
+      const childEnv = {
+        ...process.env,
+        SESSION_SYNC_DATA_DIR: store.dataDir,
+        SESSION_SYNC_RUNTIME: 'cli',
+      };
+      if (initAlias) childEnv.SESSION_SYNC_INIT_ALIAS = initAlias;
+      if (initChannel) childEnv.SESSION_SYNC_INIT_CHANNEL = initChannel;
+      store.close();
+      const child = spawnAgyChild(agyBin, agyArgs, {
+        cwd: process.cwd(),
+        stdio: 'inherit',
+        env: childEnv,
+      });
+      await new Promise((resolve) => {
+        child.on('exit', (code) => {
+          process.exitCode = code ?? 0;
+          resolve();
+        });
+        child.on('error', (err) => {
+          console.error(err instanceof Error ? err.message : String(err));
+          process.exitCode = 1;
+          resolve();
+        });
+      });
+      return;
+    }
+
     if (cmd === 'send') {
       const from = typeof flags.from === 'string' ? flags.from : '';
       const message = typeof flags.message === 'string' ? flags.message : '';
       if (!from || !message) {
         console.error('Usage: cli.mjs send --from <id> --message <text> [--channel <ch>] [--topic <topicId>] [--alias <a>] [--to <t>] [--priority normal|urgent] [--kind <k>]');
         process.exitCode = 1;
+        return;
+      }
+      if (from.trim() === 'human-ui') {
+        let targetChannel = (typeof flags.channel === 'string' && flags.channel.trim())
+          ? flags.channel
+          : undefined;
+        const targetTopic = (typeof flags.topic === 'string' && flags.topic.trim())
+          ? flags.topic
+          : undefined;
+        if (!targetChannel && !targetTopic && typeof flags.to === 'string' && flags.to.trim()) {
+          const targetSess = resolveSessionIdentifier(store, flags.to);
+          if (targetSess) {
+            targetChannel = targetSess.defaultChannel
+              || (Array.isArray(targetSess.channels) && targetSess.channels[0])
+              || undefined;
+          }
+        }
+        const res = store.publishHumanMessage({
+          channel: targetChannel,
+          topicId: targetTopic,
+          body: message,
+          to: typeof flags.to === 'string' ? flags.to : undefined,
+          priority: typeof flags.priority === 'string' ? flags.priority : 'normal',
+          kind: typeof flags.kind === 'string' ? flags.kind : 'msg',
+          senderAlias: (typeof flags.alias === 'string' && flags.alias.trim()) ? flags.alias : undefined,
+        });
+        const wake = dispatchAutoWakeForMessage({ store, message: res });
+        console.log(JSON.stringify({ ...res, autoWake: wake }, null, 2));
         return;
       }
       if (typeof flags.alias === 'string' && flags.alias.trim()) {
@@ -208,7 +409,8 @@ function main() {
         priority: typeof flags.priority === 'string' ? flags.priority : 'normal',
         kind: typeof flags.kind === 'string' ? flags.kind : 'msg',
       });
-      console.log(JSON.stringify(res, null, 2));
+      const wake = dispatchAutoWakeForMessage({ store, message: res });
+      console.log(JSON.stringify({ ...res, autoWake: wake }, null, 2));
       return;
     }
 
@@ -258,11 +460,11 @@ function main() {
       return;
     }
 
-    console.error('Unknown command. Supported: status, send, clear-channel, watch, search, locks, tasks');
+    console.error('Unknown command. Supported: status, ps, spawn, logs, stop, run, send, clear-channel, watch, search, locks, tasks');
     process.exitCode = 1;
   } finally {
-    store.close();
+    try { store.close(); } catch {}
   }
 }
 
-main();
+void main();

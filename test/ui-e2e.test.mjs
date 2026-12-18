@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -6,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { after, describe, it } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -42,6 +43,13 @@ const V2_ARTIFACT_DIR = path.join(
   'antigravity',
   'brain',
   'b1355473-f0cd-4fa8-a906-2170b5e510ce'
+);
+const V3_ARTIFACT_DIR = path.join(
+  os.homedir(),
+  '.gemini',
+  'antigravity',
+  'brain',
+  'ef0bfe8c-9dca-49e9-b2f7-a81bfe252c3c'
 );
 
 function syncScreenshotCopyToBrain(srcPath, filename, brainDir = V1_ARTIFACT_DIR) {
@@ -180,6 +188,253 @@ async function assertNoStrayWatchProcesses(dataDir, trackedPids = []) {
     [],
     `Expected 0 stray cli.mjs watch processes for ${dataDir}, found: ${strayPids.join(', ')}`
   );
+}
+
+function findStrayCliWorkerPids(dataDir, mockAgyPath = '') {
+  const normDir = String(dataDir || '').trim().toLowerCase();
+  const normMock = String(mockAgyPath || '').trim().toLowerCase();
+  if (!normDir && !normMock) return [];
+  if (process.platform === 'win32') {
+    const psCmd = [
+      "$ErrorActionPreference = 'SilentlyContinue'",
+      "Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'node.exe' -and $_.CommandLine } | Select-Object ProcessId, CommandLine | ConvertTo-Json -Compress",
+    ].join('; ');
+    try {
+      const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psCmd], {
+        encoding: 'utf8',
+        windowsHide: true,
+        timeout: 10000,
+      }).trim();
+      if (!out) return [];
+      const parsed = JSON.parse(out);
+      const rows = Array.isArray(parsed) ? parsed : [parsed];
+      return rows
+        .filter((r) => {
+          const cmd = String(r?.CommandLine || '').toLowerCase();
+          const isWorker = normDir && cmd.includes('cli.mjs') && cmd.includes('worker') && cmd.includes(normDir);
+          const isMock = normMock && cmd.includes(normMock);
+          return isWorker || isMock;
+        })
+        .map((r) => Number(r.ProcessId))
+        .filter((pid) => Number.isFinite(pid) && pid > 0 && isPidAlive(pid));
+    } catch {
+      return [];
+    }
+  }
+  try {
+    const out = execFileSync('ps', ['-eo', 'pid=,args='], { encoding: 'utf8', timeout: 5000 });
+    return out
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .map((line) => {
+        const m = /^(\d+)\s+([\s\S]+)$/.exec(line);
+        return m ? { pid: Number(m[1]), cmd: m[2].toLowerCase() } : null;
+      })
+      .filter((item) => {
+        if (!item || !Number.isFinite(item.pid) || item.pid <= 0 || item.pid === process.pid) return false;
+        const isWorker = normDir && item.cmd.includes('cli.mjs') && item.cmd.includes('worker') && item.cmd.includes(normDir);
+        const isMock = normMock && item.cmd.includes(normMock);
+        return (isWorker || isMock) && isPidAlive(item.pid);
+      })
+      .map((item) => item.pid);
+  } catch {
+    return [];
+  }
+}
+
+async function assertNoStrayCliWorkerProcesses(dataDir, mockAgyPath = '', timeoutMs = 6000) {
+  const deadline = Date.now() + timeoutMs;
+  let strayPids = [];
+  while (Date.now() < deadline) {
+    strayPids = findStrayCliWorkerPids(dataDir, mockAgyPath);
+    if (strayPids.length === 0) return;
+    await sleep(150);
+  }
+  assert.deepStrictEqual(
+    strayPids,
+    [],
+    `Expected 0 stray cli.mjs worker or mock-agy processes for ${dataDir}, found: ${strayPids.join(', ')}`
+  );
+}
+
+function createMockAgyScript(dir) {
+  const scriptPath = path.join(dir, 'mock-agy.mjs');
+  const script = `import crypto from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
+
+const args = process.argv.slice(2);
+if (args[0] === 'models') {
+  process.stdout.write([
+    'fetching models...',
+    'MODEL_PLACEHOLDER_M37\\tGemini 4 Hydrogen (Low)',
+    'MODEL_PLACEHOLDER_M35\\tClaude Sonnet 4.6 (Thinking)',
+  ].join('\\n') + '\\n');
+  process.exit(0);
+}
+
+let resumeId = '';
+let prompt = '';
+let model = '';
+let mode = 'safe';
+let autoAll = false;
+
+for (let i = 0; i < args.length; i++) {
+  const a = args[i];
+  if (a === '-r' && args[i + 1]) {
+    resumeId = args[++i];
+  } else if (a === '-p' && args[i + 1]) {
+    prompt = args[++i];
+  } else if (a === '--model' && args[i + 1]) {
+    model = args[++i];
+  } else if (a === '--mode' && args[i + 1]) {
+    mode = args[++i];
+  } else if (a === '--dangerously-skip-permissions') {
+    autoAll = true;
+  }
+}
+
+const cid = resumeId || ('conv-cli-' + crypto.randomBytes(4).toString('hex'));
+const emit = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+
+await delay(30);
+emit({ event: 'init', conversation_id: cid });
+
+await delay(30);
+emit({
+  event: 'step_update',
+  step_update: {
+    conversation_id: cid,
+    step_type: 'tool',
+    tool_name: 'mcp_session-sync_bus_sync_join',
+    state: 'ACTIVE',
+    tool_info: { name: 'sync_join', parameters: { conversationId: cid } },
+  },
+});
+
+await delay(25);
+emit({
+  event: 'step_update',
+  step_update: {
+    conversation_id: cid,
+    step_type: 'tool',
+    tool_name: 'mcp_session-sync_bus_sync_join',
+    state: 'DONE',
+    duration_seconds: 0.1,
+    tool_info: { output: 'ok' },
+  },
+});
+
+await delay(25);
+emit({
+  event: 'step_update',
+  step_update: {
+    conversation_id: cid,
+    step_type: 'tool',
+    tool_name: 'mcp_session-sync_bus_sync_publish',
+    state: 'ACTIVE',
+    tool_info: {
+      name: 'sync_publish',
+      parameters: { model: model || 'default', permission: autoAll ? 'auto_all' : mode },
+    },
+  },
+});
+
+await delay(25);
+emit({
+  event: 'step_update',
+  step_update: {
+    conversation_id: cid,
+    step_type: 'tool',
+    tool_name: 'mcp_session-sync_bus_sync_publish',
+    state: 'DONE',
+    duration_seconds: 0.2,
+    tool_info: { output: 'published' },
+  },
+});
+
+let responseText = '';
+if (prompt.includes('[SessionSync 自动唤醒]')) {
+  if (prompt.includes('控制台指令')) {
+    responseText = '已响应控制台紧急指令：完成权限校验与并发边界自检（0 异常）。';
+  } else {
+    responseText = '已通过零值守自动唤醒接收调度指令，认证文件锁与测试覆盖率核查通过（✓ 就绪）。';
+  }
+} else {
+  const m = /「([^」]+)」/.exec(prompt);
+  const alias = m ? m[1] : 'CLI-Worker';
+  responseText = prompt.includes('任务：')
+    ? \`[\${alias}] CLI 终端已初始化并完成首轮任务检查，进入 0-Token 待命。\`
+    : \`[\${alias}] CLI 协同终端已报到上线，待命等待协同指令。\`;
+}
+
+emit({
+  event: 'step_update',
+  step_update: {
+    conversation_id: cid,
+    step_type: 'agent_response',
+    text_delta: responseText,
+  },
+});
+
+await delay(20);
+emit({
+  event: 'result',
+  result: {
+    conversation_id: cid,
+    status: 'SUCCESS',
+    duration_seconds: 0.3,
+    usage: { total_tokens: 360 },
+    response: responseText,
+  },
+});
+`;
+  fs.writeFileSync(scriptPath, script, 'utf8');
+  return scriptPath;
+}
+
+function createMockCliSummaryDb(dbFilePath, rows = []) {
+  fs.mkdirSync(path.dirname(dbFilePath), { recursive: true });
+  const db = new DatabaseSync(dbFilePath);
+  try {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        app_data_dir TEXT NOT NULL,
+        title TEXT NOT NULL DEFAULT '',
+        preview TEXT NOT NULL DEFAULT '',
+        step_count INTEGER NOT NULL DEFAULT 0,
+        last_modified_time TEXT NOT NULL DEFAULT '',
+        workspace_uris TEXT NOT NULL DEFAULT '[]',
+        status TEXT NOT NULL DEFAULT '',
+        parent_conversation_id TEXT NOT NULL DEFAULT '',
+        killed INTEGER NOT NULL DEFAULT 0
+      );
+    `);
+    const stmt = db.prepare(`
+      INSERT OR REPLACE INTO conversation_summaries (
+        conversation_id, app_data_dir, title, preview, step_count,
+        last_modified_time, workspace_uris, status, parent_conversation_id, killed
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    for (const r of rows) {
+      stmt.run(
+        r.conversation_id,
+        r.app_data_dir || 'antigravity-cli',
+        r.title || '',
+        r.preview || '',
+        Number(r.step_count || 0),
+        r.last_modified_time || '',
+        r.workspace_uris || '[]',
+        r.status || 'IDLE',
+        r.parent_conversation_id || '',
+        Number(r.killed || 0)
+      );
+    }
+  } finally {
+    db.close();
+  }
+  return dbFilePath;
 }
 
 function spawnWatchProcess({ conversationId, dataDir, intervalMs = 150, extraArgs = [] }) {
@@ -392,7 +647,7 @@ function assertStrictInjectSteps(out, label = 'hook output') {
 }
 
 class McpStdioClient {
-  constructor(dataDir) {
+  constructor(dataDir, extraEnv = {}) {
     this.nextId = 1;
     this.pending = new Map();
     this.stderr = '';
@@ -401,7 +656,7 @@ class McpStdioClient {
 
     this.child = spawn(process.execPath, ['--no-warnings', MCP_SCRIPT], {
       cwd: PLUGIN_ROOT,
-      env: buildIsolatedEnv(dataDir),
+      env: buildIsolatedEnv(dataDir, extraEnv),
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
@@ -1220,8 +1475,9 @@ class HostSurface {
       const el = document.querySelector(${JSON.stringify(selector)});
       if (!el) return false;
       el.value = ${JSON.stringify(value)};
+      if (el.value !== ${JSON.stringify(value)}) return false;
       el.dispatchEvent(new Event('change', { bubbles: true }));
-      return el.value === ${JSON.stringify(value)};
+      return true;
     })()`);
     assert.equal(ok, true, `Failed to select value ${value} in ${selector}`);
     await sleep(30);
@@ -3056,12 +3312,8 @@ describe('Headless Chrome CDP E2E suite (Global View + Aux Pane)', () => {
     let browserUserDataDir = '';
 
     const docsAssetsDir = path.join(PLUGIN_ROOT, 'docs', 'assets');
-    const globalScreenshotPath = process.env.CI
-      ? getArtifactScreenshotPath('global-v1.png', V1_ARTIFACT_DIR)
-      : path.join(docsAssetsDir, 'global-v1.png');
-    const auxScreenshotPath = process.env.CI
-      ? getArtifactScreenshotPath('aux-v1.png', V1_ARTIFACT_DIR)
-      : path.join(docsAssetsDir, 'aux-v1.png');
+    const globalScreenshotPath = getArtifactScreenshotPath('global-v1.png', V1_ARTIFACT_DIR);
+    const auxScreenshotPath = getArtifactScreenshotPath('aux-v1.png', V1_ARTIFACT_DIR);
 
     try {
       await mcpClient.initialize();
@@ -3660,12 +3912,8 @@ describe('Headless Chrome CDP E2E suite (Global View + Aux Pane)', () => {
     const docsAssetsDir = path.join(PLUGIN_ROOT, 'docs', 'assets');
     const onboardingScreenshotPath = getArtifactScreenshotPath('v2-onboarding.png', V2_ARTIFACT_DIR);
     const playbookScreenshotPath = getArtifactScreenshotPath('v2-playbook-modal.png', V2_ARTIFACT_DIR);
-    const globalScreenshotPath = process.env.CI
-      ? getArtifactScreenshotPath('global-v1.png', V2_ARTIFACT_DIR)
-      : path.join(docsAssetsDir, 'global-v1.png');
-    const auxScreenshotPath = process.env.CI
-      ? getArtifactScreenshotPath('aux-v1.png', V2_ARTIFACT_DIR)
-      : path.join(docsAssetsDir, 'aux-v1.png');
+    const globalScreenshotPath = getArtifactScreenshotPath('global-v1.png', V2_ARTIFACT_DIR);
+    const auxScreenshotPath = getArtifactScreenshotPath('aux-v1.png', V2_ARTIFACT_DIR);
     const dbPath = path.join(dataDir, 'sync.db');
 
     try {
@@ -3901,7 +4149,7 @@ describe('Headless Chrome CDP E2E suite (Global View + Aux Pane)', () => {
         assert.ok(labelsAndSummaries.idleSummary.includes('📌 构建多会话协同任务看板与快捷指令栏'));
         assert.equal(labelsAndSummaries.idleBadge, '已空闲');
         assert.equal(labelsAndSummaries.unnamedRenameBtn, '设角色');
-        assert.ok(labelsAndSummaries.groupHeaders.some((h) => h.includes('在线与值守')));
+        assert.ok(labelsAndSummaries.groupHeaders.some((h) => h.includes('在线与自动响应')));
         assert.ok(labelsAndSummaries.groupHeaders.some((h) => h.includes('已休眠会话')));
 
         await globalSurface.clickElement(
@@ -4319,6 +4567,555 @@ describe('Headless Chrome CDP E2E suite (Global View + Aux Pane)', () => {
     assert.equal(fs.existsSync(path.join(docsAssetsDir, 'aux-v1.png')), true, 'docs/assets/aux-v1.png must exist');
     assert.equal(fs.existsSync(onboardingScreenshotPath), true, 'v2-onboarding.png must exist');
     assert.equal(fs.existsSync(playbookScreenshotPath), true, 'v2-playbook-modal.png must exist');
+  });
+
+  it('verifies v3.0.0 CLI Workbench E2E (spawn single & dual squad, local CLI takeover, cli_ready zero-watch auto-wake, live CLI console) across Global (1280x800) & Aux (390x760)', async () => {
+    const dataDir = createTempDir('e2e-v3-db-');
+    const wsParent = createTempDir('e2e-v3-ws-');
+    const wsDir = path.join(wsParent, 'V3WorkbenchApp');
+    fs.mkdirSync(path.join(wsDir, 'src', 'auth'), { recursive: true });
+    fs.mkdirSync(path.join(wsDir, '.git'), { recursive: true });
+    fs.writeFileSync(path.join(wsDir, '.git', 'HEAD'), 'ref: refs/heads/feat/v3-cli-workbench\n', 'utf8');
+
+    const mockAgyDir = createTempDir('e2e-v3-mock-agy-');
+    const mockAgyPath = createMockAgyScript(mockAgyDir);
+    const summaryDbDir = createTempDir('e2e-v3-summary-');
+    const localCliAuditId = 'conv-local-cli-audit-aaaa1111';
+    const localCliPerfId = 'conv-local-cli-perf-bbbb2222';
+    const summaryDbPath = createMockCliSummaryDb(path.join(summaryDbDir, 'conversation_summaries.db'), [
+      {
+        conversation_id: localCliAuditId,
+        app_data_dir: 'antigravity-cli',
+        title: '终端架构走查与并发压测',
+        preview: '已完成 SQLite WAL 并发基准校验并输出瓶颈报告',
+        step_count: 14,
+        last_modified_time: '2026-12-18 09:20:00',
+        workspace_uris: JSON.stringify([pathToFileURL(wsDir).href]),
+        status: 'COMPLETED',
+        killed: 0,
+      },
+      {
+        conversation_id: localCliPerfId,
+        app_data_dir: 'antigravity-cli',
+        title: '热点查询索引调优',
+        preview: '正在对比 messages_fts 与复合索引查询延迟',
+        step_count: 8,
+        last_modified_time: '2026-12-18 09:10:00',
+        workspace_uris: JSON.stringify([pathToFileURL(wsDir).href]),
+        status: 'IDLE',
+        killed: 0,
+      },
+      {
+        conversation_id: 'conv-local-cli-killed-cccc3333',
+        app_data_dir: 'antigravity-cli',
+        title: '已清理历史会话',
+        preview: '不应出现在发现列表中',
+        step_count: 2,
+        last_modified_time: '2026-12-18 08:00:00',
+        workspace_uris: '[]',
+        status: 'IDLE',
+        killed: 1,
+      },
+    ]);
+
+    const sessDesktop = 'conv-v3-desktop-111111';
+    const startDesktop = await runHook(
+      'SessionStart',
+      { conversationId: sessDesktop, workspacePaths: [wsDir], cwd: wsDir, modelName: 'pro' },
+      dataDir
+    );
+    const startText = assertStrictInjectSteps(startDesktop, 'v3 SessionStart desktop');
+    const wsChannel = /channels=([^\s|]+)/.exec(startText)?.[1];
+    assert.ok(wsChannel && wsChannel.startsWith('ws:v3workbenchapp-'), `expected ws channel, got ${wsChannel}`);
+
+    const mcpClient = new McpStdioClient(dataDir, {
+      SESSION_SYNC_AGY_BIN: mockAgyPath,
+      SESSION_SYNC_CLI_SUMMARY_DB: summaryDbPath,
+      SESSION_SYNC_SKIP_MODEL_PROBE: '0',
+    });
+
+    let hostServer = null;
+    let browser = null;
+    let browserPid = null;
+    let browserUserDataDir = '';
+
+    const docsAssetsDir = path.join(PLUGIN_ROOT, 'docs', 'assets');
+    const spawnScreenshotPath = getArtifactScreenshotPath('v3-cli-spawn.png', V3_ARTIFACT_DIR);
+    const consoleScreenshotPath = getArtifactScreenshotPath('v3-cli-console.png', V3_ARTIFACT_DIR);
+    const globalScreenshotPath = process.env.CI
+      ? getArtifactScreenshotPath('global-v1.png', V3_ARTIFACT_DIR)
+      : path.join(docsAssetsDir, 'global-v1.png');
+    const auxScreenshotPath = process.env.CI
+      ? getArtifactScreenshotPath('aux-v1.png', V3_ARTIFACT_DIR)
+      : path.join(docsAssetsDir, 'aux-v1.png');
+    const dbPath = path.join(dataDir, 'sync.db');
+
+    try {
+      await mcpClient.initialize();
+
+      await mcpClient.callTool('sync_join', {
+        conversationId: sessDesktop,
+        workspace: wsDir,
+        channel: wsChannel,
+        alias: '主控桌面',
+      });
+      await runHook(
+        'PreInvocation',
+        {
+          conversationId: sessDesktop,
+          workspacePaths: [wsDir],
+          cwd: wsDir,
+          invocationNum: 1,
+          lastUserInput: '统筹桌面与 CLI 协同编排并核验发布状态',
+        },
+        dataDir
+      );
+      await runHook(
+        'PostToolUse',
+        {
+          conversationId: sessDesktop,
+          workspacePaths: [wsDir],
+          cwd: wsDir,
+          toolCall: {
+            name: 'edit_file',
+            args: { Path: path.join(wsDir, 'src', 'auth', 'orchestrator.ts') },
+          },
+        },
+        dataDir
+      );
+      await mcpClient.callTool('sync_publish', {
+        conversationId: sessDesktop,
+        workspace: wsDir,
+        channel: wsChannel,
+        message: '桌面端架构契约与锁边界已就绪，准备协同拉起 agy CLI 终端联调。',
+        kind: 'msg',
+        priority: 'normal',
+      });
+
+      hostServer = await startMockHostServer(mcpClient);
+      browser = await CdpBrowser.launch();
+      browserPid = browser.chromeProc.pid;
+      browserUserDataDir = browser.userDataDir;
+
+      let testVerifyCid = '';
+
+      // =========================================================================
+      // PART 1: Global View (1280x800) - Spawn CLI, Dual Squad, Import, Auto-Wake, Live Console
+      // =========================================================================
+      const globalSurface = await browser.openHostSurface({
+        url: `${hostServer.baseUrl}/host?mode=global`,
+        width: 1280,
+        height: 800,
+      });
+
+      try {
+        globalSurface.assertZeroErrors('v3 global initial load');
+
+        await globalSurface.waitFor(
+          `document.querySelectorAll('#sessions-list .session-card').length === 1 &&
+           Boolean(document.querySelector('#sessions-list [data-session-id="${sessDesktop}"] .runtime-pill.is-desktop'))`,
+          { message: 'Expected seeded Desktop session card with .runtime-pill.is-desktop' }
+        );
+
+        // Verify v3 onboarding action #1 points to CLI spawn, then dismiss onboarding cleanly
+        const onboardingBtnText = await globalSurface.evalApp(
+          `document.getElementById('btn-onboarding-spawn-cli')?.textContent?.trim() || ''`
+        );
+        assert.ok(onboardingBtnText.includes('一键拉起后台 agy CLI 协同终端'));
+        await globalSurface.clickSelector('#btn-dismiss-onboarding');
+        await globalSurface.waitFor(
+          `document.getElementById('onboarding-card')?.hidden === true`,
+          { message: 'Onboarding card must dismiss cleanly' }
+        );
+
+        // Switch to workspace channel tab
+        await globalSurface.clickSelector(`.channel-tab[data-channel=${JSON.stringify(wsChannel)}]`);
+
+        // 1. Click 💻 + 新建 CLI (#btn-open-cli-spawn) -> verify mock-agy env & models -> capture v3-cli-spawn.png -> spawn single worker
+        await globalSurface.clickSelector('#btn-open-cli-spawn');
+        await globalSurface.waitFor(
+          `document.getElementById('cli-spawn-modal')?.hidden === false &&
+           document.getElementById('cli-spawn-env-status')?.classList.contains('is-ok') &&
+           document.querySelectorAll('#cli-spawn-model option').length === 3`,
+          { timeoutMs: 10000, message: '#cli-spawn-modal must detect mock agy CLI and populate 2 mock models' }
+        );
+        const envText = await globalSurface.evalApp(
+          `document.getElementById('cli-spawn-env-status')?.textContent?.trim() || ''`
+        );
+        assert.ok(envText.includes('2 个可用模型'), `Expected 2 models in env status, got: ${envText}`);
+        assert.ok(envText.includes('2 个历史 CLI 会话'), `Expected 2 discoverable sessions in env status, got: ${envText}`);
+
+        await globalSurface.clickSelector('#cli-spawn-role-chips .role-preset-chip[data-cli-role="测试验证"]');
+        assert.equal(await globalSurface.evalApp(`document.getElementById('cli-spawn-alias')?.value`), '测试验证');
+        await globalSurface.selectValue('#cli-spawn-channel', wsChannel);
+        await globalSurface.selectValue('#cli-spawn-model', 'MODEL_PLACEHOLDER_M37');
+        await globalSurface.clearAndType('#cli-spawn-prompt', '核查认证模块文件锁与测试覆盖率');
+        assert.equal(
+          await globalSurface.evalApp('document.documentElement.scrollWidth <= window.innerWidth + 2'),
+          true,
+          'v3 Global spawn modal must have zero horizontal overflow'
+        );
+        await globalSurface.captureScreenshot(spawnScreenshotPath);
+
+        await globalSurface.clickSelector('#btn-submit-cli-spawn');
+        testVerifyCid = await globalSurface.waitFor(
+          `(() => {
+            const modal = document.getElementById('cli-spawn-modal');
+            if (!modal || !modal.hidden) return '';
+            const card = Array.from(document.querySelectorAll('#sessions-list .session-card')).find(
+              (c) => c.querySelector('.session-alias')?.textContent?.trim() === '测试验证'
+            );
+            if (!card) return '';
+            const isCli = Boolean(card.querySelector('.runtime-pill.is-cli'));
+            const badge = card.querySelector('.status-badge.status-cli-ready')?.textContent?.trim() || '';
+            const step = card.querySelector('.session-cli-step')?.textContent?.trim() || '';
+            return isCli && badge === '⚡ CLI 就绪' && step ? (card.dataset.sessionId || '') : '';
+          })()`,
+          { timeoutMs: 12000, message: 'Spawned CLI worker 测试验证 must render 💻 CLI, ⚡ CLI 就绪, and .session-cli-step' }
+        );
+        assert.ok(testVerifyCid, 'Spawned CLI worker must resolve conversationId');
+
+        const groupAndSummaryAfterSingle = await globalSurface.evalApp(`({
+          headers: Array.from(document.querySelectorAll('#sessions-list .sessions-group-header')).map((e) => e.textContent.trim()),
+          summary: document.getElementById('summary-badge')?.textContent?.trim() || '',
+        })`);
+        assert.ok(
+          groupAndSummaryAfterSingle.headers.some((h) => h.includes('🟢 在线与自动响应')),
+          `Expected 🟢 在线与自动响应 header, got: ${groupAndSummaryAfterSingle.headers.join(', ')}`
+        );
+        assert.ok(
+          groupAndSummaryAfterSingle.summary.includes('CLI 1'),
+          `Expected CLI 1 in summary badge, got: ${groupAndSummaryAfterSingle.summary}`
+        );
+
+        // 2. Test dual-squad preset (dev_review: 后端开发 + 代码审查) via #btn-panel-spawn-cli
+        await globalSurface.clickSelector('#btn-panel-spawn-cli');
+        await globalSurface.waitFor(
+          `document.getElementById('cli-spawn-modal')?.hidden === false`,
+          { message: '#btn-panel-spawn-cli must open #cli-spawn-modal' }
+        );
+        await globalSurface.clickSelector('#cli-spawn-presets .cli-preset-btn[data-cli-preset="dev_review"]');
+        const squadModalState = await globalSurface.evalApp(`({
+          hintHidden: document.getElementById('cli-spawn-squad-hint')?.hidden,
+          hintText: document.getElementById('cli-spawn-squad-hint')?.textContent?.trim() || '',
+          aliasDisabled: document.getElementById('cli-spawn-alias')?.disabled,
+        })`);
+        assert.equal(squadModalState.hintHidden, false);
+        assert.ok(squadModalState.hintText.includes('后端开发') && squadModalState.hintText.includes('代码审查'));
+        assert.equal(squadModalState.aliasDisabled, true);
+
+        await globalSurface.selectValue('#cli-spawn-channel', wsChannel);
+        await globalSurface.clickSelector('#btn-submit-cli-spawn');
+
+        await globalSurface.waitFor(
+          `(() => {
+            const modal = document.getElementById('cli-spawn-modal');
+            if (!modal || !modal.hidden) return false;
+            if (document.querySelectorAll('#sessions-list .cli-job-card').length !== 0) return false;
+            const cards = Array.from(document.querySelectorAll('#sessions-list .session-card'));
+            const readyAliases = cards
+              .filter((c) => c.querySelector('.runtime-pill.is-cli') &&
+                c.querySelector('.status-badge.status-cli-ready')?.textContent?.trim() === '⚡ CLI 就绪' &&
+                c.querySelector('.session-cli-step')?.textContent?.trim())
+              .map((c) => c.querySelector('.session-alias')?.textContent?.trim());
+            return readyAliases.includes('后端开发') && readyAliases.includes('代码审查');
+          })()`,
+          { timeoutMs: 12000, message: 'Dual-squad CLI workers (后端开发 + 代码审查) must finish spawning and reach ⚡ CLI 就绪' }
+        );
+
+        // 3. Click 📥 接管 CLI (#btn-open-cli-import) -> verify 2 mock local sessions load -> take over localCliAuditId
+        await globalSurface.clickSelector('#btn-open-cli-import');
+        await globalSurface.waitFor(
+          `document.getElementById('cli-import-modal')?.hidden === false &&
+           document.querySelectorAll('#cli-import-list .cli-import-item').length === 2`,
+          { timeoutMs: 8000, message: '#cli-import-modal must display 2 non-killed local CLI sessions from mock SUMMARY DB' }
+        );
+        const importListText = await globalSurface.evalApp(
+          `document.getElementById('cli-import-list')?.textContent || ''`
+        );
+        assert.ok(importListText.includes('终端架构走查与并发压测'));
+        assert.ok(importListText.includes('热点查询索引调优'));
+        assert.equal(importListText.includes('已清理历史会话'), false);
+
+        await globalSurface.selectValue('#cli-import-channel', wsChannel);
+        await globalSurface.clearAndType(
+          `#cli-import-list .cli-import-item[data-conversation-id="${localCliAuditId}"] .cli-import-alias-input`,
+          '架构走查CLI'
+        );
+        await globalSurface.clickSelector(
+          `#cli-import-list .cli-import-item[data-conversation-id="${localCliAuditId}"] .btn-import-cli-session`
+        );
+        await globalSurface.waitFor(
+          `document.querySelector('#cli-import-list .cli-import-item[data-conversation-id="${localCliAuditId}"] .status-badge.status-cli-ready')?.textContent?.trim() === '⚡ 已托管'`,
+          { timeoutMs: 8000, message: 'Taken-over local CLI session must show ⚡ 已托管 badge' }
+        );
+        await globalSurface.clickSelector('#btn-done-cli-import');
+        await globalSurface.waitFor(
+          `document.getElementById('cli-import-modal')?.hidden === true &&
+           Boolean(document.querySelector('#sessions-list [data-session-id="${localCliAuditId}"] .status-badge.status-cli-ready'))`,
+          { message: 'Imported local CLI session must appear in #sessions-list as ⚡ CLI 就绪' }
+        );
+        const importedCardCheck = await globalSurface.evalApp(`({
+          alias: document.querySelector('#sessions-list [data-session-id="${localCliAuditId}"] .session-alias')?.textContent?.trim(),
+          pill: document.querySelector('#sessions-list [data-session-id="${localCliAuditId}"] .runtime-pill.is-cli')?.textContent?.trim(),
+          step: document.querySelector('#sessions-list [data-session-id="${localCliAuditId}"] .session-cli-step')?.textContent?.trim(),
+          totalSessions: document.querySelectorAll('#sessions-list .session-card').length,
+        })`);
+        assert.equal(importedCardCheck.alias, '架构走查CLI');
+        assert.equal(importedCardCheck.pill, '💻 CLI');
+        assert.ok(importedCardCheck.step.includes('已接入 SessionSync'));
+        assert.equal(importedCardCheck.totalSessions, 5);
+
+        // 4. Select cli_ready CLI worker (测试验证) as composer target -> verify green is-ready hint -> send -> auto-wake -> ✓ 已送达 -> CLI reply
+        await globalSurface.selectValue('#composer-target', '测试验证');
+        const cliHintState = await globalSurface.evalApp(`({
+          hidden: document.getElementById('composer-delivery-hint')?.hidden,
+          isReady: document.getElementById('composer-delivery-hint')?.classList.contains('is-ready'),
+          isWarn: document.getElementById('composer-delivery-hint')?.classList.contains('is-warn'),
+          text: document.getElementById('composer-delivery-hint-text')?.textContent?.trim() || '',
+          copyBtnHidden: document.getElementById('btn-copy-watch-cmd')?.hidden,
+        })`);
+        assert.equal(cliHintState.hidden, false);
+        assert.equal(cliHintState.isReady, true, 'cli_ready target must render green .is-ready composer hint');
+        assert.equal(cliHintState.isWarn, false);
+        assert.ok(cliHintState.text.includes('测试验证') && cliHintState.text.includes('自动拉起执行'));
+        assert.equal(cliHintState.copyBtnHidden, true, '#btn-copy-watch-cmd must stay hidden for cli_ready target');
+
+        await globalSurface.clearAndType('#composer-input', '请立即核查认证模块文件锁与测试覆盖率');
+        await globalSurface.clickSelector('#composer-send');
+
+        await globalSurface.waitFor(
+          `(() => {
+            const cards = Array.from(document.querySelectorAll('#timeline-list .msg-card'));
+            const humanMsg = cards.find((c) => c.classList.contains('is-human') && c.textContent.includes('请立即核查认证模块文件锁与测试覆盖率'));
+            const delivered = humanMsg?.querySelector('.badge-delivery.delivery-delivered')?.textContent?.trim() === '✓ 已送达';
+            const cliReply = cards.some((c) => !c.classList.contains('is-human') && c.textContent.includes('测试验证') && c.textContent.includes('已通过零值守自动唤醒接收调度指令'));
+            const readyAgain = document.querySelector('#sessions-list [data-session-id="${testVerifyCid}"] .status-badge.status-cli-ready')?.textContent?.trim() === '⚡ CLI 就绪';
+            return Boolean(delivered && cliReply && readyAgain);
+          })()`,
+          { timeoutMs: 12000, message: 'Message to cli_ready worker must auto-wake, transition to ✓ 已送达, and render CLI response in timeline' }
+        );
+
+        // 5. Open #cli-console-modal (📺 控制台) -> verify cli_events log -> toggle perm/autoWake -> send instruction -> capture v3-cli-console.png
+        await globalSurface.clickSelector(`#sessions-list [data-session-id="${testVerifyCid}"] .btn-cli-console`);
+        await globalSurface.waitFor(
+          `document.getElementById('cli-console-modal')?.hidden === false &&
+           Array.from(document.querySelectorAll('#cli-console-log .cli-log-entry')).some((e) => e.textContent.includes('wake_init')) &&
+           Array.from(document.querySelectorAll('#cli-console-log .cli-log-entry')).some((e) => e.textContent.includes('tool_done')) &&
+           Array.from(document.querySelectorAll('#cli-console-log .cli-log-entry')).some((e) => e.textContent.includes('result'))`,
+          { timeoutMs: 8000, message: '#cli-console-modal must render wake_init, tool_done, and result cli_events' }
+        );
+
+        // Toggle permissionMode to auto_all and verify SQLite
+        await globalSurface.selectValue('#cli-console-perm', 'auto_all');
+        await globalSurface.waitFor(
+          `document.getElementById('cli-console-perm')?.value === 'auto_all' &&
+           Array.from(document.querySelectorAll('#toast-container .toast')).some((t) => t.textContent.includes('已更新 CLI 控制台配置'))`,
+          { message: 'Changing #cli-console-perm must update CLI permission mode' }
+        );
+        const dbPermCheck = new DatabaseSync(dbPath, { readOnly: true, timeout: 5000 });
+        try {
+          const row = dbPermCheck.prepare('SELECT cli_permission_mode FROM sessions WHERE conversation_id = ?').get(testVerifyCid);
+          assert.equal(row?.cli_permission_mode, 'auto_all');
+        } finally {
+          dbPermCheck.close();
+        }
+
+        // Toggle autoWake OFF then back ON
+        await globalSurface.clickSelector('#btn-cli-console-autowake');
+        await globalSurface.waitFor(
+          `document.getElementById('btn-cli-console-autowake')?.textContent?.trim() === '⚪ 自动唤醒：关' &&
+           document.getElementById('cli-console-status')?.textContent?.trim() === '已空闲'`,
+          { message: 'Toggling autoWake OFF must show ⚪ 自动唤醒：关 and 已空闲' }
+        );
+        await globalSurface.clickSelector('#btn-cli-console-autowake');
+        await globalSurface.waitFor(
+          `document.getElementById('btn-cli-console-autowake')?.textContent?.trim() === '⚡ 自动唤醒：开' &&
+           document.getElementById('cli-console-status')?.textContent?.trim() === '⚡ CLI 就绪'`,
+          { message: 'Toggling autoWake ON must restore ⚡ 自动唤醒：开 and ⚡ CLI 就绪' }
+        );
+
+        // Send instruction from #cli-console-input -> verify auto-wake execution + log rendering -> capture v3-cli-console.png
+        await globalSurface.clearAndType('#cli-console-input', '控制台指令：请补充一条并发边界自检结论');
+        await globalSurface.clickSelector('#btn-cli-console-send');
+        await globalSurface.waitFor(
+          `(() => {
+            const logText = document.getElementById('cli-console-log')?.textContent || '';
+            const status = document.getElementById('cli-console-status')?.textContent?.trim() || '';
+            return logText.includes('控制台指令：请补充一条并发边界自检结论') &&
+              logText.includes('已响应控制台紧急指令') &&
+              status === '⚡ CLI 就绪';
+          })()`,
+          { timeoutMs: 12000, message: 'Sending instruction from #cli-console-input must wake CLI, stream logs, and return to ⚡ CLI 就绪' }
+        );
+        await globalSurface.evalApp(`(() => {
+          const logEl = document.getElementById('cli-console-log');
+          if (logEl) logEl.scrollTop = logEl.scrollHeight;
+        })()`);
+        await globalSurface.captureScreenshot(consoleScreenshotPath);
+
+        await globalSurface.clickSelector('#btn-close-cli-console-modal');
+        await globalSurface.waitFor(
+          `document.getElementById('cli-console-modal')?.hidden === true`,
+          { message: 'Closing #cli-console-modal must hide modal cleanly' }
+        );
+
+        // Wait for console reply in main timeline, let 主控桌面 sync & publish summary so both 🖥 桌面 and 💻 CLI appear prominently, then capture docs/assets/global-v1.png
+        await globalSurface.waitFor(
+          `Array.from(document.querySelectorAll('#timeline-list .msg-card')).some((c) => c.textContent.includes('已响应控制台紧急指令'))`,
+          { timeoutMs: 8000, message: 'CLI response to console instruction must render in main timeline' }
+        );
+        await mcpClient.callTool('sync_read', {
+          conversationId: sessDesktop,
+          channel: wsChannel,
+          limit: 20,
+        });
+        await mcpClient.callTool('sync_publish', {
+          conversationId: sessDesktop,
+          workspace: wsDir,
+          channel: wsChannel,
+          message: '主控桌面已汇总 CLI 核查与控制台自检结论，全链路协同就绪。',
+          kind: 'msg',
+          priority: 'normal',
+        });
+        await globalSurface.clickSelector('#btn-refresh');
+        await globalSurface.waitFor(
+          `Array.from(document.querySelectorAll('#timeline-list .msg-card')).some((c) => c.textContent.includes('主控桌面已汇总 CLI 核查'))`,
+          { timeoutMs: 6000, message: 'Desktop summary message must render in main timeline' }
+        );
+        await globalSurface.selectValue('#composer-target', '测试验证');
+        await globalSurface.waitFor(
+          `document.querySelectorAll('#toast-container .toast').length === 0`,
+          { timeoutMs: 6000, message: 'Previous toasts should expire before v3 global showcase screenshot' }
+        );
+        await globalSurface.evalApp(`(() => {
+          const sl = document.getElementById('sessions-list');
+          if (sl) sl.scrollTop = 0;
+          const ts = document.getElementById('timeline-scroll');
+          if (ts) ts.scrollTop = ts.scrollHeight;
+        })()`);
+        assert.equal(
+          await globalSurface.evalApp('document.documentElement.scrollWidth <= window.innerWidth + 2'),
+          true,
+          'v3 Global View must have zero horizontal overflow at 1280x800'
+        );
+        globalSurface.assertZeroErrors('v3 global before screenshot');
+        await globalSurface.captureScreenshot(globalScreenshotPath);
+        syncScreenshotCopyToBrain(globalScreenshotPath, 'global-v1.png', V3_ARTIFACT_DIR);
+      } finally {
+        await globalSurface.close();
+      }
+
+      // =========================================================================
+      // PART 2: Aux Pane (390x760) - Compact CLI+Desktop Chips, Detail Drawer, Hint, 0 Overflow -> aux-v1.png
+      // =========================================================================
+      const auxSurface = await browser.openHostSurface({
+        url: `${hostServer.baseUrl}/host?mode=aux`,
+        width: 390,
+        height: 760,
+      });
+
+      try {
+        auxSurface.assertZeroErrors('v3 aux initial load');
+
+        await auxSurface.waitFor(
+          `document.querySelectorAll('#sessions-list .session-card').length === 5`,
+          { message: 'v3 Aux Pane must display all 5 CLI+Desktop session chips' }
+        );
+        await auxSurface.clickSelector(`.channel-tab[data-channel=${JSON.stringify(wsChannel)}]`);
+
+        const auxInit = await auxSurface.evalApp(`({
+          surfaceBadge: document.getElementById('surface-mode-badge')?.textContent?.trim(),
+          cliChipCount: document.querySelectorAll('#sessions-list .session-card .runtime-pill.is-cli').length,
+          desktopChipCount: document.querySelectorAll('#sessions-list .session-card .runtime-pill.is-desktop').length,
+          overflowOk: document.documentElement.scrollWidth <= window.innerWidth + 2,
+        })`);
+        assert.equal(auxInit.surfaceBadge, '侧栏协同');
+        assert.equal(auxInit.cliChipCount, 4);
+        assert.equal(auxInit.desktopChipCount, 1);
+        assert.equal(auxInit.overflowOk, true, 'v3 Aux Pane initial load must have zero horizontal overflow at 390x760');
+
+        // Click compact CLI chip -> inspect detail drawer -> clear filter
+        await auxSurface.clickElement(
+          `document.querySelector('#sessions-list [data-session-id="${testVerifyCid}"]')`,
+          'v3 aux click CLI chip'
+        );
+        await auxSurface.waitFor(
+          `document.getElementById('session-detail-drawer')?.hidden === false &&
+           Boolean(document.querySelector('#session-detail-drawer .runtime-pill.is-cli')) &&
+           Boolean(document.querySelector('#session-detail-drawer .btn-cli-console'))`,
+          { message: 'Aux detail drawer must render CLI badges and 📺 控制台 button' }
+        );
+        assert.equal(
+          await auxSurface.evalApp('document.documentElement.scrollWidth <= window.innerWidth + 2'),
+          true,
+          'v3 Aux detail drawer must have zero horizontal overflow at 390x760'
+        );
+        await auxSurface.clickSelector('#btn-clear-session-filter');
+
+        await auxSurface.selectValue('#composer-target', '测试验证');
+        assert.equal(
+          await auxSurface.evalApp(`document.getElementById('composer-delivery-hint')?.classList.contains('is-ready')`),
+          true
+        );
+        assert.equal(
+          await auxSurface.evalApp(`document.getElementById('btn-copy-watch-cmd')?.hidden`),
+          true
+        );
+
+        await auxSurface.evalApp(`(() => {
+          const sl = document.getElementById('sessions-list');
+          if (sl) sl.scrollLeft = 0;
+          const ct = document.getElementById('channel-tabs');
+          if (ct) ct.scrollLeft = 0;
+          const qc = document.getElementById('composer-quick-chips');
+          if (qc) qc.scrollLeft = 0;
+          const ts = document.getElementById('timeline-scroll');
+          if (ts) ts.scrollTop = ts.scrollHeight;
+        })()`);
+
+        await auxSurface.clickElement(
+          `Array.from(
+            Array.from(document.querySelectorAll('#timeline-list .msg-card'))
+              .find((c) => c.textContent.includes('主控桌面已汇总 CLI 核查'))
+              ?.querySelectorAll('.msg-actions button') || []
+          ).find((b) => b.textContent.trim() === '挂为上下文')`,
+          'v3 aux click 挂为上下文 for toast'
+        );
+        await auxSurface.waitFor(
+          `document.querySelectorAll('#toast-container .toast').length > 0`,
+          { message: 'Expected active toast in v3 Aux Pane' }
+        );
+        await auxSurface.assertToastsAboveComposer('v3 aux context toast');
+        assert.equal(
+          await auxSurface.evalApp('document.documentElement.scrollWidth <= window.innerWidth + 2'),
+          true,
+          'v3 Aux Pane final layout must have zero horizontal overflow at 390x760'
+        );
+
+        await auxSurface.captureScreenshot(auxScreenshotPath);
+        syncScreenshotCopyToBrain(auxScreenshotPath, 'aux-v1.png', V3_ARTIFACT_DIR);
+        auxSurface.assertZeroErrors('v3 aux end');
+      } finally {
+        await auxSurface.close();
+      }
+    } finally {
+      if (browser) {
+        await browser.close();
+        browser = null;
+      }
+      if (hostServer) await hostServer.close();
+      await mcpClient.close();
+      if (browserUserDataDir) {
+        await assertNoStrayBrowserProcesses(browserPid, browserUserDataDir);
+      }
+      await assertNoStrayCliWorkerProcesses(dataDir, mockAgyPath);
+    }
+
+    assert.equal(fs.existsSync(path.join(docsAssetsDir, 'global-v1.png')), true, 'docs/assets/global-v1.png must exist');
+    assert.equal(fs.existsSync(path.join(docsAssetsDir, 'aux-v1.png')), true, 'docs/assets/aux-v1.png must exist');
+    assert.equal(fs.existsSync(spawnScreenshotPath), true, 'v3-cli-spawn.png must exist');
+    assert.equal(fs.existsSync(consoleScreenshotPath), true, 'v3-cli-console.png must exist');
   });
 });
 

@@ -20,7 +20,13 @@
           <span id="summary-badge" class="summary-badge">连接中…</span>
         </div>
         <div class="toolbar-actions">
-          <button id="btn-open-playbooks" type="button" class="btn btn-xs btn-primary" title="一键发起多会话协作剧本（自动建话题与任务看板）">
+          <button id="btn-open-cli-spawn" type="button" class="btn btn-xs btn-primary" title="一键拉起后台 agy CLI 协同终端（免值守·秒级自动唤醒）">
+            💻 + 新建 CLI
+          </button>
+          <button id="btn-open-cli-import" type="button" class="btn btn-xs btn-ghost" title="扫描并接管本机已有的 agy CLI 会话">
+            📥 接管 CLI
+          </button>
+          <button id="btn-open-playbooks" type="button" class="btn btn-xs btn-ghost" title="一键发起多会话协作剧本（自动建话题与任务看板）">
             ⚡ 协作剧本
           </button>
           <button id="btn-open-guide" type="button" class="btn btn-xs btn-ghost" title="查看新手向导与常用对话口令">
@@ -70,6 +76,9 @@
             <span id="sessions-count" class="count-pill">0</span>
           </div>
           <div class="panel-header-actions">
+            <button id="btn-panel-spawn-cli" type="button" class="btn btn-xs btn-primary" title="新建后台 agy CLI 协同终端">
+              + CLI
+            </button>
             <button id="btn-hide-blank-idle" type="button" class="btn btn-xs btn-ghost" aria-pressed="false" title="隐藏无任务摘要、未设角色且已休眠的空白会话">
               隐藏空白
             </button>
@@ -150,22 +159,19 @@
             <div id="onboarding-live-diag" class="onboarding-live-diag"></div>
             <div class="onboarding-actions-grid">
               <div class="onboarding-step-card" data-step="1">
-                <div class="onboarding-step-title">① 设角色认窗口</div>
-                <div class="onboarding-step-desc">把 <code>sess-*</code> 改成后端/前端/审查，一眼分清窗口职责。</div>
-                <button id="btn-onboarding-rename" type="button" class="btn btn-xs btn-ghost">✏️ 给会话设角色</button>
+                <div class="onboarding-step-title">① 拉起 CLI 协同终端</div>
+                <div class="onboarding-step-desc">无需手动开启值守；0 进程 0 Token 待命，收到消息或被 @ 自动唤醒执行。</div>
+                <button id="btn-onboarding-spawn-cli" type="button" class="btn btn-xs btn-primary">🚀 一键拉起后台 agy CLI 协同终端（免值守·秒级自动唤醒）</button>
               </div>
               <div class="onboarding-step-card" data-step="2">
-                <div class="onboarding-step-title">② 开启 0-Token 值守</div>
-                <div class="onboarding-step-desc">空闲窗口不会自动唤醒；开启值守后 0 Token 待命、1 秒响应。</div>
-                <div class="onboarding-step-btns">
-                  <button id="btn-onboarding-wakeup" type="button" class="btn btn-xs btn-ghost">🌙 查看唤醒/值守方法</button>
-                  <button id="btn-onboarding-watch-current" type="button" class="btn btn-xs btn-primary" hidden>⚡ 当前会话进值守</button>
-                </div>
+                <div class="onboarding-step-title">② 一键协作剧本</div>
+                <div class="onboarding-step-desc">选好协同场景，自动建话题、生成依赖看板并置顶派发给桌面与 CLI 会话。</div>
+                <button id="btn-onboarding-playbook" type="button" class="btn btn-xs btn-ghost">⚡ 打开协作剧本</button>
               </div>
               <div class="onboarding-step-card" data-step="3">
-                <div class="onboarding-step-title">③ 一键协作剧本</div>
-                <div class="onboarding-step-desc">选好协同场景，自动建话题、生成依赖看板并置顶派发。</div>
-                <button id="btn-onboarding-playbook" type="button" class="btn btn-xs btn-primary">⚡ 打开协作剧本</button>
+                <div class="onboarding-step-title">③ 接管本机 CLI 会话</div>
+                <div class="onboarding-step-desc">扫描本机历史 agy CLI 对话并接入总线，实现桌面与终端无缝互通。</div>
+                <button id="btn-onboarding-import-cli" type="button" class="btn btn-xs btn-ghost">📥 接管本机 CLI 会话</button>
               </div>
             </div>
             <div class="onboarding-cheatsheet">
@@ -612,6 +618,146 @@
         <div class="modal-actions">
           <button id="btn-cancel-lock" type="button" class="btn btn-xs btn-ghost">取消</button>
           <button id="btn-submit-lock" type="button" class="btn btn-xs btn-primary">🛡 确认上锁</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="cli-spawn-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="cli-spawn-modal-title">
+      <div class="modal-card modal-card-wide">
+        <div class="modal-header">
+          <h3 id="cli-spawn-modal-title" class="modal-title">💻 新建后台 agy CLI 协同终端</h3>
+          <button id="btn-close-cli-spawn-modal" type="button" class="btn btn-xs btn-ghost">关闭</button>
+        </div>
+        <div id="cli-spawn-env-status" class="cli-env-status">正在检测本机 agy CLI 环境与可用模型…</div>
+        <div class="modal-field">
+          <span class="modal-label">协同编队模式</span>
+          <div id="cli-spawn-presets" class="cli-presets-grid" role="radiogroup" aria-label="CLI 编队预设">
+            <button type="button" class="cli-preset-btn is-selected" data-cli-preset="single" aria-pressed="true">👤 单个 CLI 终端</button>
+            <button type="button" class="cli-preset-btn" data-cli-preset="dev_review" aria-pressed="false">⚡ 双人组：开发 + 独立审查</button>
+            <button type="button" class="cli-preset-btn" data-cli-preset="fe_be" aria-pressed="false">⚡ 双人组：前端 + 后端联调</button>
+          </div>
+          <div id="cli-spawn-squad-hint" class="cli-squad-hint" hidden></div>
+        </div>
+        <div class="modal-field">
+          <label class="modal-label" for="cli-spawn-alias">角色别名</label>
+          <div id="cli-spawn-role-chips" class="role-presets-row">
+            <button type="button" class="role-preset-chip" data-cli-role="后端开发">后端开发</button>
+            <button type="button" class="role-preset-chip" data-cli-role="前端界面">前端界面</button>
+            <button type="button" class="role-preset-chip" data-cli-role="代码审查">代码审查</button>
+            <button type="button" class="role-preset-chip" data-cli-role="测试验证">测试验证</button>
+            <button type="button" class="role-preset-chip" data-cli-role="Bug定界">Bug定界</button>
+          </div>
+          <input id="cli-spawn-alias" type="text" class="modal-input" maxlength="48" placeholder="例如：后端开发 / 代码审查" autocomplete="off">
+        </div>
+        <div class="modal-field">
+          <label class="modal-label" for="cli-spawn-cwd">工作区目录（cwd）</label>
+          <div id="cli-spawn-cwd-chips" class="cli-cwd-chips" hidden></div>
+          <input id="cli-spawn-cwd" type="text" class="modal-input" placeholder="例如：D:\Projects\MyApp（留空则使用默认主目录）" autocomplete="off">
+        </div>
+        <div class="modal-field-row">
+          <div class="modal-field">
+            <label class="modal-label" for="cli-spawn-channel">所属协同频道</label>
+            <select id="cli-spawn-channel" class="modal-input"></select>
+          </div>
+          <div class="modal-field">
+            <label class="modal-label" for="cli-spawn-perm">工具与编辑权限模式</label>
+            <select id="cli-spawn-perm" class="modal-input">
+              <option value="safe" selected>安全模式（safe：允许 MCP 与编辑）</option>
+              <option value="auto_all">全自动模式（auto_all：免确认执行）</option>
+            </select>
+          </div>
+        </div>
+        <div class="modal-field">
+          <div class="modal-label-row">
+            <label class="modal-label" for="cli-spawn-model">CLI 模型（可选）</label>
+            <button id="btn-refresh-cli-env" type="button" class="btn btn-xs btn-ghost">刷新模型</button>
+          </div>
+          <select id="cli-spawn-model" class="modal-input">
+            <option value="">默认模型（跟随 agy CLI 配置）</option>
+          </select>
+        </div>
+        <div class="modal-field">
+          <label class="modal-label" for="cli-spawn-prompt">初始任务指令（可选）</label>
+          <textarea id="cli-spawn-prompt" class="modal-textarea modal-textarea-input" rows="3" placeholder="留空则自动报到并进入 0-Token 待命就绪状态；填写后将立即执行首轮任务…"></textarea>
+        </div>
+        <div class="modal-actions">
+          <button id="btn-cancel-cli-spawn" type="button" class="btn btn-xs btn-ghost">取消</button>
+          <button id="btn-submit-cli-spawn" type="button" class="btn btn-xs btn-primary">🚀 拉起 CLI 终端</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="cli-import-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="cli-import-modal-title">
+      <div class="modal-card modal-card-wide">
+        <div class="modal-header">
+          <h3 id="cli-import-modal-title" class="modal-title">📥 接管本机 agy CLI 会话</h3>
+          <div class="modal-header-actions">
+            <button id="btn-refresh-cli-import" type="button" class="btn btn-xs btn-ghost">重新扫描</button>
+            <button id="btn-close-cli-import-modal" type="button" class="btn btn-xs btn-ghost">关闭</button>
+          </div>
+        </div>
+        <p class="modal-hint">从本机 <code>~/.gemini/antigravity-cli</code> 发现历史会话并接入 Session Sync，开启后 0 进程待命、被 @ 或发消息自动唤醒。</p>
+        <div class="cli-terminal-cmd-box">
+          <div class="cli-terminal-cmd-title">外部终端同步指令（在系统终端直接运行同样自动接入总线）：</div>
+          <div class="cli-terminal-cmd-row">
+            <code class="cli-cmd-code">agy</code>
+            <button id="btn-copy-cli-cmd-new" type="button" class="btn btn-xs btn-ghost">📋 复制 agy</button>
+            <code id="cli-import-resume-example" class="cli-cmd-code">agy -r &lt;id&gt;</code>
+            <button id="btn-copy-cli-cmd-resume" type="button" class="btn btn-xs btn-ghost">📋 复制 agy -r</button>
+          </div>
+        </div>
+        <div class="modal-field">
+          <label class="modal-label" for="cli-import-channel">接入后加入频道</label>
+          <select id="cli-import-channel" class="modal-input"></select>
+        </div>
+        <div id="cli-import-list" class="cli-import-list"></div>
+        <div class="modal-actions">
+          <button id="btn-done-cli-import" type="button" class="btn btn-xs btn-ghost">完成</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="cli-console-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="cli-console-title">
+      <div class="modal-card modal-card-wide cli-console-card">
+        <div class="modal-header">
+          <div class="cli-console-title-group">
+            <h3 id="cli-console-title" class="modal-title">📺 CLI 控制台</h3>
+            <span id="cli-console-short-id" class="session-short-id"></span>
+            <span id="cli-console-status" class="status-badge status-cli-ready">⚡ CLI 就绪</span>
+          </div>
+          <button id="btn-close-cli-console-modal" type="button" class="btn btn-xs btn-ghost">关闭</button>
+        </div>
+        <div class="cli-console-toolbar">
+          <label class="control-group" title="切换 CLI 权限模式">
+            <span class="control-label">权限</span>
+            <select id="cli-console-perm" class="select-control" aria-label="CLI 权限模式">
+              <option value="safe">safe</option>
+              <option value="auto_all">auto_all</option>
+            </select>
+          </label>
+          <button id="btn-cli-console-autowake" type="button" class="btn btn-xs btn-cli-autowake is-active" aria-pressed="true">
+            ⚡ 自动唤醒：开
+          </button>
+          <button id="btn-cli-console-copy-cmd" type="button" class="btn btn-xs btn-ghost">
+            📋 复制终端命令 (agy -r)
+          </button>
+          <button id="btn-cli-console-stop" type="button" class="btn btn-xs btn-stop-watch" disabled>
+            ⏹ 停止执行
+          </button>
+        </div>
+        <div id="cli-console-meta" class="cli-console-meta"></div>
+        <div id="cli-console-log" class="cli-console-log" role="log" aria-live="polite"></div>
+        <div class="cli-console-input-row">
+          <textarea
+            id="cli-console-input"
+            class="composer-textarea cli-console-input"
+            rows="2"
+            placeholder="向该 CLI 会话发送紧急指令（Ctrl+Enter 发送，立即自动唤醒执行）..."
+            aria-label="CLI 控制台指令输入"
+          ></textarea>
+          <button id="btn-cli-console-send" type="button" class="btn btn-primary composer-send-btn">
+            发送
+          </button>
         </div>
       </div>
     </div>
